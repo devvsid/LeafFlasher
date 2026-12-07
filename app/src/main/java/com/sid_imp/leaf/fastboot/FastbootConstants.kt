@@ -31,10 +31,10 @@ object FastbootConstants {
     const val RECONNECT_TIMEOUT_MS = 120000L
     const val REBOOT_WAIT_TIME_SECONDS = 16
 
-    // Linux kernel usbfs MAX_USBFS_BUFFER_SIZE is 16 KB (16384 B); avoids fastbootd OTG URB stalls
-    const val BULK_CHUNK_SIZE = 16 * 1024
-    const val STREAM_BUFFER_SIZE = 1024 * 1024
-    const val BUFFER_SIZE = 4096
+    // High-speed 128 KB bulk writes with automatic fallback down to 16 KB/4 KB on legacy kernels
+    const val BULK_CHUNK_SIZE = 128 * 1024
+    const val STREAM_BUFFER_SIZE = 4 * 1024 * 1024
+    const val BUFFER_SIZE = 8192
 }
 
 enum class FastbootMode {

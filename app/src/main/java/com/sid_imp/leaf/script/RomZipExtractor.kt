@@ -1704,7 +1704,7 @@ object RomZipExtractor {
                                         inflater
                                     ).use { inf ->
                                         FileOutputStream(tempPayload).use { fos ->
-                                            val buf = ByteArray(512 * 1024)
+                                            val buf = ByteArray(2 * 1024 * 1024)
                                             var r: Int
                                             while (inf.read(buf).also { r = it } > 0) {
                                                 if (isCancelled()) throw CancellationException("Extraction cancelled")
@@ -1738,7 +1738,7 @@ object RomZipExtractor {
             // 2. Extract selected direct .img/.bin entries
             val usedNames = outFiles.mapTo(mutableSetOf()) { it.name.lowercase(Locale.US) }
             val recordByPath = records.associateBy { it.name }
-            val buf = ByteArray(512 * 1024)
+            val buf = ByteArray(2 * 1024 * 1024)
             var lastUiMs = 0L
 
             for (sel in directSelections) {
@@ -2034,7 +2034,7 @@ object RomZipExtractor {
                     } else {
                         ZipInputStream(bufferedInput).use { zipIn ->
                         var entry = zipIn.nextEntry
-                        val buf = ByteArray(512 * 1024)
+                        val buf = ByteArray(2 * 1024 * 1024)
                         while (entry != null) {
                             if (isCancelled()) throw CancellationException("Extraction cancelled")
                             val cleanName = File(entry.name).name

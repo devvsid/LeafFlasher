@@ -403,7 +403,7 @@ object PayloadDumper {
             }
             emitStreamSnapshot(selectedPartitions.first().name, force = true)
 
-            val threadBuffer = ByteArray(512 * 1024)
+            val threadBuffer = ByteArray(1024 * 1024)
             var currentBlobPos = 0L
             var prevOffset = -1L
             var prevLen = -1L
@@ -554,7 +554,7 @@ object PayloadDumper {
         val usedHeap = Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()
         val freeHeap = maxHeap - usedHeap
         val memoryConstrained = freeHeap < 256L * 1024 * 1024
-        val maxConcurrency = if (memoryConstrained) 2 else maxOf(2, minOf(6, Runtime.getRuntime().availableProcessors()))
+        val maxConcurrency = if (memoryConstrained) 2 else maxOf(2, minOf(8, Runtime.getRuntime().availableProcessors()))
         val semaphore = Semaphore(maxConcurrency)
 
         // Prioritize firmware partitions first so device controls & fastbootd files are ready immediately

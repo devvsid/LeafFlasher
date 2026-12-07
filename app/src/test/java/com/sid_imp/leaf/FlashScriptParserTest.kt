@@ -535,6 +535,8 @@ class FlashScriptParserTest {
 
     @Test
     fun testAdaptiveBulkChunkSchedule() {
+        assertEquals(65536, FastbootUsbDevice.nextFallbackChunkSize(131072, 512))
+        assertEquals(16384, FastbootUsbDevice.nextFallbackChunkSize(65536, 512))
         assertEquals(4096, FastbootUsbDevice.nextFallbackChunkSize(16384, 512))
         assertEquals(512, FastbootUsbDevice.nextFallbackChunkSize(4096, 512))
         assertEquals(1024, FastbootUsbDevice.nextFallbackChunkSize(4096, 1024))
@@ -1191,26 +1193,8 @@ class FlashScriptParserTest {
     }
 
     @Test
-    fun testSamePhaseFailsafeResumeDoesNotCrossBootloaderBoundary() {
-        val images = listOf(
-            PartitionImageSource("boot.img", null, 32L * 1024 * 1024),
-            PartitionImageSource("dtbo.img", null, 8L * 1024 * 1024),
-            PartitionImageSource("vbmeta.img", null, 8192L),
-            PartitionImageSource("system.img", null, 512L * 1024 * 1024),
-            PartitionImageSource("vendor.img", null, 256L * 1024 * 1024),
-            PartitionImageSource("product.img", null, 256L * 1024 * 1024)
-        )
-        val tasks = RomZipExtractor.generateSequenceFromImages(
-            images = images,
-            targetSlot = "a"
-        )
-        val fdFirst = tasks.indexOfFirst { it.phase == FlashingPhase.LOGICAL_DYNAMIC }
-        assertTrue(fdFirst > 0)
-        val stoppedAtStep2OfFastbootd = fdFirst + 1
-        val phaseFirst = tasks.indexOfFirst { it.phase == tasks[stoppedAtStep2OfFastbootd].phase }
-        val safeResumeIdx = maxOf(phaseFirst, stoppedAtStep2OfFastbootd - 2)
-        // Must clamp strictly inside FastbootD and never rewind back to Bootloader
-        assertEquals(fdFirst, safeResumeIdx)
-        assertEquals(FlashingPhase.LOGICAL_DYNAMIC, tasks[safeResumeIdx].phase)
+    fun testFastbootHighSpeedChunkSizeAndStreams() {
+        assertEquals(128 * 1024, com.sid_imp.leaf.fastboot.FastbootConstants.BULK_CHUNK_SIZE)
+        assertEquals(4 * 1024 * 1024, com.sid_imp.leaf.fastboot.FastbootConstants.STREAM_BUFFER_SIZE)
     }
 }

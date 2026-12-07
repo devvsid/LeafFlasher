@@ -26,13 +26,15 @@ class FastbootUsbDevice(
 
     companion object {
         /**
-         * Adaptive USB bulk packet fallback schedule (`16 KB -> 4 KB -> endpoint maxPacketSize`),
-         * allowing strict/custom-kernel Qualcomm xHCI host controllers to step down cleanly on OTG errors
-         * without sending raw `CLEAR_FEATURE(ENDPOINT_HALT)` packets that desync DATA0/DATA1 toggles.
+         * Adaptive USB bulk packet fallback schedule (`128 KB -> 64 KB -> 16 KB -> 4 KB -> endpoint maxPacketSize`),
+         * delivering maximum OTG throughput on modern kernels while stepping down cleanly on strict
+         * xHCI controllers without sending `CLEAR_FEATURE(ENDPOINT_HALT)` packets that desync DATA0/DATA1 toggles.
          */
         fun nextFallbackChunkSize(currentSize: Int, maxPacketSize: Int): Int? {
             val minChunk = maxOf(maxPacketSize, 512)
             return when {
+                currentSize > 64 * 1024 -> 64 * 1024
+                currentSize > 16 * 1024 -> 16 * 1024
                 currentSize > 4096 -> 4096
                 currentSize > minChunk -> minChunk
                 else -> null
