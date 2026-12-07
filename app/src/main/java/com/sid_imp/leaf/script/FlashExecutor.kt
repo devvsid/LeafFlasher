@@ -23,6 +23,16 @@ enum class FlashExecutionState {
     CANCELLED
 }
 
+data class FlashFailureDiagnostic(
+    val kind: String = "",
+    val title: String = "",
+    val explanation: String = "",
+    val canAutoFixSpace: Boolean = false,
+    val canSwitchFastbootd: Boolean = false,
+    val resumeIndex: Int = 0,
+    val stoppedPhase: FlashingPhase = FlashingPhase.FIRMWARE_BOOTLOADER
+)
+
 data class ExecutionProgress(
     val currentStep: Int = 0,
     val totalSteps: Int = 0,
@@ -48,6 +58,9 @@ class FlashExecutor(
 
     private val _progressFlow = MutableStateFlow(ExecutionProgress())
     val progressFlow: StateFlow<ExecutionProgress> = _progressFlow.asStateFlow()
+
+    private val _lastFailureDiagnostic = MutableStateFlow<FlashFailureDiagnostic?>(null)
+    val lastFailureDiagnostic: StateFlow<FlashFailureDiagnostic?> = _lastFailureDiagnostic.asStateFlow()
 
     private val _logFlow = MutableStateFlow<List<String>>(emptyList())
     val logFlow: StateFlow<List<String>> = _logFlow.asStateFlow()
@@ -161,6 +174,7 @@ class FlashExecutor(
     fun executeTasks(
         tasks: List<FlashTask>,
         scope: CoroutineScope,
+        startIndex: Int = 0,
         onComplete: (Boolean) -> Unit = {}
     ) {
         if (tasks.isEmpty()) {
@@ -171,6 +185,9 @@ class FlashExecutor(
             return
         }
 
+        val clampedStart = startIndex.coerceIn(0, tasks.lastIndex)
+        val resumePhase = tasks[clampedStart].phase
+        _lastFailureDiagnostic.value = null
         isCancelled = false
         isPaused = false
 
@@ -179,6 +196,13 @@ class FlashExecutor(
             val initialMode = usbManager.modeFlow.value
             if (initialDevice == null || !initialDevice.isConnected || !initialMode.isBootloaderOrFastbootd) {
                 addLog("✗ Bootloader or Fastbootd not detected")
+                _lastFailureDiagnostic.value = FlashFailureDiagnostic(
+                    kind = "DISCONNECTED",
+                    title = "Phone Not Connected",
+                    explanation = "Connect the target phone in Bootloader or FastbootD mode via USB OTG, then tap Continue Flashing.",
+                    resumeIndex = clampedStart,
+                    stoppedPhase = resumePhase
+                )
                 _progressFlow.value = _progressFlow.value.copy(
                     state = FlashExecutionState.FAILED,
                     statusMessage = "Bootloader or Fastbootd required"
@@ -188,10 +212,11 @@ class FlashExecutor(
             }
             var activeDevice: FastbootDevice = initialDevice
 
-            val hasBootloaderPhaseFlash = tasks.any {
+            // Never reboot backward from FastbootD -> Bootloader when continuing inside FastbootD/Logical phase!
+            val hasRemainingBootloaderFlash = tasks.drop(clampedStart).any {
                 it.phase == FlashingPhase.FIRMWARE_BOOTLOADER && it.type == TaskType.FLASH
             }
-            if (initialMode == FastbootMode.FASTBOOTD && hasBootloaderPhaseFlash) {
+            if (initialMode == FastbootMode.FASTBOOTD && hasRemainingBootloaderFlash) {
                 addLog("Rebooting Fastbootd -> Bootloader...")
                 _progressFlow.value = _progressFlow.value.copy(
                     state = FlashExecutionState.WAITING_FOR_RECONNECT,
@@ -249,8 +274,19 @@ class FlashExecutor(
 
             var success = true
             var logicalPartitionsPreResetDone = false
+            var lastAttemptedIdx = clampedStart
+            var lastAttemptedPhase = tasks[clampedStart].phase
+            var lastFailureText = ""
 
-            for (index in tasks.indices) {
+            for (index in 0 until clampedStart) {
+                tasks[index].status = TaskStatus.COMPLETED
+            }
+
+            if (clampedStart > 0) {
+                addLog("↻ Continuing from step ${clampedStart + 1}/${tasks.size} (${resumePhase.name})…")
+            }
+
+            for (index in clampedStart until tasks.size) {
                 if (isCancelled) {
                     addLog("✗ Flash cancelled")
                     success = false
@@ -267,7 +303,37 @@ class FlashExecutor(
                 }
 
                 val task = tasks[index]
+                lastAttemptedIdx = index
+                lastAttemptedPhase = task.phase
                 task.status = TaskStatus.RUNNING
+
+                // When resuming directly at a LOGICAL_DYNAMIC task while phone is in Bootloader, switch to FastbootD first
+                if (fastbootdSupported &&
+                    (task.phase == FlashingPhase.LOGICAL_DYNAMIC) &&
+                    activeDevice.currentMode == FastbootMode.BOOTLOADER &&
+                    task.type != TaskType.REBOOT_FASTBOOT
+                ) {
+                    addLog("Rebooting to Fastbootd for logical partitions...")
+                    _progressFlow.value = _progressFlow.value.copy(
+                        state = FlashExecutionState.WAITING_FOR_RECONNECT,
+                        statusMessage = "Switching to FastbootD (normal reboot, do not unplug)..."
+                    )
+                    activeDevice.reboot("fastboot")
+                    val fdDev = usbManager.waitForReconnection(
+                        expectedMode = FastbootMode.FASTBOOTD,
+                        onStatusUpdate = { status ->
+                            _progressFlow.value = _progressFlow.value.copy(statusMessage = status)
+                        }
+                    )
+                    if (fdDev == null || !usbManager.modeFlow.value.let { it == FastbootMode.FASTBOOTD }) {
+                        lastFailureText = "Timed out entering Fastbootd"
+                        task.status = TaskStatus.FAILED
+                        task.errorMessage = lastFailureText
+                        success = false
+                        break
+                    }
+                    activeDevice = fdDev
+                }
 
                 val stepNum = index + 1
                 val baseOverallPercent = ((index * 100) / tasks.size).coerceIn(0, 99)
@@ -866,8 +932,60 @@ class FlashExecutor(
                 task.durationMs = System.currentTimeMillis() - startTime
             }
 
-            val finalState = if (success) FlashExecutionState.COMPLETED else FlashExecutionState.FAILED
-            val finalMsg = if (success) "Flashing completed!" else "Flashing failed"
+            val finalState = when {
+                isCancelled -> FlashExecutionState.CANCELLED
+                success -> FlashExecutionState.COMPLETED
+                else -> FlashExecutionState.FAILED
+            }
+            val finalMsg = when {
+                isCancelled -> "Flashing paused/stopped at step ${lastAttemptedIdx + 1}"
+                success -> "Flashing completed!"
+                else -> lastFailureText.ifBlank {
+                    tasks.getOrNull(lastAttemptedIdx)?.errorMessage?.takeIf { it.isNotBlank() } ?: "Flashing failed"
+                }
+            }
+
+            if (!success) {
+                // Same-phase failsafe rewind up to 2 steps (never rewinds back across Bootloader <-> FastbootD boundary!)
+                val phaseFirst = tasks.indexOfFirst { it.phase == lastAttemptedPhase }.let { if (it >= 0) it else 0 }
+                val safeResumeIdx = maxOf(phaseFirst, lastAttemptedIdx - 2).coerceIn(0, tasks.lastIndex)
+                val lowErr = finalMsg.lowercase()
+                val diag = when {
+                    lowErr.contains("no space") || lowErr.contains("not enough space") || lowErr.contains("resize") -> FlashFailureDiagnostic(
+                        kind = "NO_SPACE",
+                        title = "Not Enough Dynamic Partition Space",
+                        explanation = "Your super partition ran out of free blocks. If flashing a Custom ROM, attach super_empty.img; if flashing a Port ROM, delete unused opposite-slot/OEM logical partitions below and Continue.",
+                        canAutoFixSpace = true,
+                        resumeIndex = safeResumeIdx,
+                        stoppedPhase = lastAttemptedPhase
+                    )
+                    lowErr.contains("not found") || lowErr.contains("does not exist") || lowErr.contains("is logical") -> FlashFailureDiagnostic(
+                        kind = "PARTITION_NOT_FOUND",
+                        title = "Partition Not Found / Needs FastbootD",
+                        explanation = "The partition table rejected this target in the current mode. Switch to FastbootD or check target partition name, then Continue Flashing.",
+                        canSwitchFastbootd = activeDevice.currentMode != FastbootMode.FASTBOOTD,
+                        resumeIndex = safeResumeIdx,
+                        stoppedPhase = lastAttemptedPhase
+                    )
+                    lowErr.contains("lock") || lowErr.contains("not allowed") -> FlashFailureDiagnostic(
+                        kind = "LOCKED",
+                        title = "Bootloader Locked / Write Blocked",
+                        explanation = "Unlock the device bootloader first before flashing images.",
+                        resumeIndex = safeResumeIdx,
+                        stoppedPhase = lastAttemptedPhase
+                    )
+                    else -> FlashFailureDiagnostic(
+                        kind = if (isCancelled) "CANCELLED" else "ERROR",
+                        title = if (isCancelled) "Flashing Stopped" else "Flashing Interrupted",
+                        explanation = finalMsg + ". Tap Continue Flashing to safely resume from step ${safeResumeIdx + 1} (same phase fail-safe).",
+                        resumeIndex = safeResumeIdx,
+                        stoppedPhase = lastAttemptedPhase
+                    )
+                }
+                _lastFailureDiagnostic.value = diag
+            } else {
+                _lastFailureDiagnostic.value = null
+            }
 
             _progressFlow.value = _progressFlow.value.copy(
                 overallPercent = if (success) 100 else _progressFlow.value.overallPercent,
@@ -876,7 +994,7 @@ class FlashExecutor(
                 statusMessage = finalMsg
             )
 
-            addLog(if (success) "✓ Flash completed successfully!" else "✗ Flashing stopped due to error")
+            addLog(if (success) "✓ Flash completed successfully!" else "✗ $finalMsg")
             onComplete(success)
         }
     }

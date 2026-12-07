@@ -29,6 +29,12 @@ import java.util.zip.Inflater
 import java.util.zip.InflaterInputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
+import com.github.luben.zstd.ZstdInputStream
+import org.apache.commons.compress.archivers.sevenz.SevenZFile
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
+import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
+import org.tukaani.xz.XZInputStream
 
 data class ActiveExtractionWorker(
     val partitionName: String,
@@ -273,7 +279,17 @@ object RomZipExtractor {
 
             // 1. FAST PATH: Check if uncompressed payload.bin can be extracted directly (Zero-Copy)
             var zeroCopyHandled = false
+            val displayName = try {
+                val proj = arrayOf(android.provider.OpenableColumns.DISPLAY_NAME)
+                context.contentResolver.query(zipUri, proj, null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            } catch (_: Exception) { null } ?: (zipUri.lastPathSegment ?: "rom.zip")
+            val lowName = displayName.lowercase(Locale.US)
+            val isNonZipContainer = isNestedArchiveFileName(lowName) && !lowName.endsWith(".zip")
+
             try {
+                if (!isNonZipContainer) {
                 val pfd = context.contentResolver.openFileDescriptor(zipUri, "r")
                 if (pfd != null) {
                     val fis = FileInputStream(pfd.fileDescriptor)
@@ -359,12 +375,38 @@ object RomZipExtractor {
                     fis.close()
                     pfd.close()
                 }
+                }
             } catch (e: Exception) {
                 zeroCopyHandled = false
             }
 
-            // 2. FALLBACK PATH: High-speed buffered streaming ZIP extraction (2MB buffer)
+            // 2. FALLBACK / GENERAL ARCHIVE PATH: .zip (compressed/fastboot), .7z, .tar, .tar.gz, .tar.xz, .tar.bz2, .tar.zst, single compressed streams
             if (!zeroCopyHandled) {
+                val rawHeader = try {
+                    context.contentResolver.openInputStream(zipUri)?.use { inp ->
+                        val h = ByteArray(8)
+                        val r = inp.read(h)
+                        if (r > 0) h.copyOf(r) else ByteArray(0)
+                    } ?: ByteArray(0)
+                } catch (_: Exception) { ByteArray(0) }
+
+                val detectedKind = detectArchiveKind(lowName, rawHeader)
+                if (detectedKind != "zip") {
+                    val spoolFile = File(targetDir, "_input_${File(displayName).name}")
+                    onProgress(
+                        ZipExtractionProgress(
+                            isExtracting = true,
+                            currentFile = spoolFile.name,
+                            percent = 12,
+                            statusMessage = "Reading ${spoolFile.name}..."
+                        )
+                    )
+                    context.contentResolver.openInputStream(zipUri)?.use { inp ->
+                        FileOutputStream(spoolFile).use { out -> inp.copyTo(out, 1024 * 1024) }
+                    }
+                    extractArchiveFile(spoolFile, targetDir, detectedKind, onLog, onProgress, basePct = 20, spanPct = 50)
+                    try { spoolFile.delete() } catch (_: Exception) {}
+                } else {
                 var totalBytes = 0L
                 val pfd = context.contentResolver.openFileDescriptor(zipUri, "r")
                 val zipFileSize = pfd?.statSize ?: 0L
@@ -372,7 +414,7 @@ object RomZipExtractor {
 
                 val rawInputStream: InputStream? = context.contentResolver.openInputStream(zipUri)
                 if (rawInputStream == null) {
-                    return@withContext ExtractionResult(false, targetDir, emptyList(), null, emptyMap(), "Could not open ZIP stream")
+                    return@withContext ExtractionResult(false, targetDir, emptyList(), null, emptyMap(), "Could not open archive stream")
                 }
 
                 val zipIn = ZipInputStream(BufferedInputStream(rawInputStream, 2 * 1024 * 1024))
@@ -393,7 +435,8 @@ object RomZipExtractor {
                             cleanName.endsWith(".raw", ignoreCase = true) ||
                             cleanName.endsWith(".bat", ignoreCase = true) ||
                             cleanName.endsWith(".sh", ignoreCase = true) ||
-                            cleanName.equals("payload.bin", ignoreCase = true)
+                            cleanName.equals("payload.bin", ignoreCase = true) ||
+                            isNestedArchiveFileName(cleanName)
                     )
 
                     if (isTarget) {
@@ -473,10 +516,28 @@ object RomZipExtractor {
                     entry = zipIn.nextEntry
                 }
                 zipIn.close()
+                }
 
-                // If package contains payload.bin, unpack partition images from it in parallel
-                val payloadBin = File(targetDir, "payload.bin")
-                if (payloadBin.exists() && payloadBin.length() > 0) {
+                // Unpack nested compressed archives (.7z, .tar*, .zip, .gz, .xz, .bz2, .zst) up to depth 2
+                unpackNestedArchivesInDir(targetDir, onLog, onProgress, maxDepth = 2)
+
+                // Re-scan extracted files including nested outputs + detect scripts
+                extractedFiles.clear()
+                targetDir.walkTopDown().filter { it.isFile }.forEach { f ->
+                    val n = f.name.lowercase(Locale.US)
+                    if (n == "payload.bin" || n.endsWith(".img") || n.endsWith(".bin") || n.endsWith(".raw") || n.endsWith(".bat") || n.endsWith(".sh")) {
+                        extractedFiles.add(f)
+                        if (n.endsWith(".bat") || n.endsWith(".sh")) {
+                            if (detectedScript == null || n.contains("flash")) {
+                                detectedScript = f
+                            }
+                        }
+                    }
+                }
+
+                // If package contains payload.bin (top-level or from nested archive), unpack partitions in parallel
+                val payloadBin = targetDir.walkTopDown().firstOrNull { it.isFile && it.name.equals("payload.bin", ignoreCase = true) }
+                if (payloadBin != null && payloadBin.length() > 0) {
                     onProgress(
                         ZipExtractionProgress(
                             isExtracting = true,
@@ -582,6 +643,210 @@ object RomZipExtractor {
                 )
             )
             ExtractionResult(false, targetDir, emptyList(), null, emptyMap(), e.message)
+        }
+    }
+
+    private val NESTED_ARCHIVE_EXTS = listOf(
+        ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
+        ".tgz", ".txz", ".tbz2", ".tzst",
+        ".zip", ".7z", ".tar", ".gz", ".xz", ".bz2", ".zst"
+    )
+
+    private fun isNestedArchiveFileName(name: String): Boolean {
+        val low = name.lowercase(Locale.US)
+        return NESTED_ARCHIVE_EXTS.any { low.endsWith(it) }
+    }
+
+    private fun stripSingleCompressionExt(name: String): String {
+        val low = name.lowercase(Locale.US)
+        for (ext in listOf(".zst", ".xz", ".gz", ".bz2")) {
+            if (low.endsWith(ext)) return name.dropLast(ext.length)
+        }
+        return "$name.out"
+    }
+
+    private fun detectArchiveKind(fileName: String, sig: ByteArray): String {
+        val low = fileName.lowercase(Locale.US)
+        if (sig.size >= 4 && sig[0] == 0x43.toByte() && sig[1] == 0x72.toByte() && sig[2] == 0x41.toByte() && sig[3] == 0x55.toByte()) {
+            return "payload"
+        }
+        if (sig.size >= 6 && sig[0] == 0x37.toByte() && sig[1] == 0x7A.toByte() && sig[2] == 0xBC.toByte() && sig[3] == 0xAF.toByte()) {
+            return "7z"
+        }
+        if (sig.size >= 4 && sig[0] == 0x50.toByte() && sig[1] == 0x4B.toByte()) {
+            return "zip"
+        }
+        if (sig.size >= 4 && sig[0] == 0x28.toByte() && sig[1] == 0xB5.toByte() && sig[2] == 0x2F.toByte() && sig[3] == 0xFD.toByte()) {
+            return if (low.endsWith(".tar.zst") || low.endsWith(".tzst")) "tar.zst" else "zst"
+        }
+        if (sig.size >= 6 && sig[0] == 0xFD.toByte() && sig[1] == 0x37.toByte() && sig[2] == 0x7A.toByte() && sig[3] == 0x58.toByte()) {
+            return if (low.endsWith(".tar.xz") || low.endsWith(".txz")) "tar.xz" else "xz"
+        }
+        if (sig.size >= 3 && sig[0] == 0x42.toByte() && sig[1] == 0x5A.toByte() && sig[2] == 0x68.toByte()) {
+            return if (low.endsWith(".tar.bz2") || low.endsWith(".tbz2")) "tar.bz2" else "bz2"
+        }
+        if (sig.size >= 2 && sig[0] == 0x1F.toByte() && sig[1] == 0x8B.toByte()) {
+            return if (low.endsWith(".tar.gz") || low.endsWith(".tgz")) "tar.gz" else "gz"
+        }
+        return when {
+            low.endsWith(".7z") -> "7z"
+            low.endsWith(".tar.zst") || low.endsWith(".tzst") -> "tar.zst"
+            low.endsWith(".tar.xz") || low.endsWith(".txz") -> "tar.xz"
+            low.endsWith(".tar.bz2") || low.endsWith(".tbz2") -> "tar.bz2"
+            low.endsWith(".tar.gz") || low.endsWith(".tgz") -> "tar.gz"
+            low.endsWith(".tar") -> "tar"
+            low.endsWith(".zst") -> "zst"
+            low.endsWith(".xz") -> "xz"
+            low.endsWith(".bz2") -> "bz2"
+            low.endsWith(".gz") -> "gz"
+            else -> "zip"
+        }
+    }
+
+    private fun extractArchiveFile(
+        archiveFile: File,
+        destDir: File,
+        kind: String,
+        onLog: (String) -> Unit,
+        onProgress: (ZipExtractionProgress) -> Unit,
+        basePct: Int = 20,
+        spanPct: Int = 50
+    ) {
+        val buf = ByteArray(1024 * 1024)
+        when (kind) {
+            "payload" -> {
+                val targetPayload = File(destDir, "payload.bin")
+                if (archiveFile.absolutePath != targetPayload.absolutePath) {
+                    archiveFile.copyTo(targetPayload, overwrite = true)
+                }
+            }
+            "zip" -> {
+                ZipInputStream(BufferedInputStream(FileInputStream(archiveFile), 1024 * 1024)).use { zin ->
+                    var e = zin.nextEntry
+                    var idx = 0
+                    while (e != null) {
+                        if (!e.isDirectory) {
+                            val clean = File(e.name).name
+                            if (clean.isNotEmpty() && !clean.startsWith("..")) {
+                                val outF = File(destDir, clean)
+                                FileOutputStream(outF).use { fos ->
+                                    var n: Int
+                                    while (zin.read(buf).also { n = it } > 0) fos.write(buf, 0, n)
+                                }
+                                idx++
+                                onProgress(ZipExtractionProgress(isExtracting = true, currentFile = clean, filesExtracted = idx, percent = minOf(basePct + spanPct, basePct + idx * 2), statusMessage = "Unpacking $clean..."))
+                            }
+                        }
+                        zin.closeEntry()
+                        e = zin.nextEntry
+                    }
+                }
+            }
+            "7z" -> {
+                SevenZFile.builder().setFile(archiveFile).get().use { z7 ->
+                    var e = z7.nextEntry
+                    var idx = 0
+                    while (e != null) {
+                        if (!e.isDirectory) {
+                            val clean = File(e.name).name
+                            if (clean.isNotEmpty() && !clean.startsWith("..")) {
+                                val outF = File(destDir, clean)
+                                FileOutputStream(outF).use { fos ->
+                                    var n: Int
+                                    while (z7.read(buf).also { n = it } > 0) fos.write(buf, 0, n)
+                                }
+                                idx++
+                                onProgress(ZipExtractionProgress(isExtracting = true, currentFile = clean, filesExtracted = idx, percent = minOf(basePct + spanPct, basePct + idx * 2), statusMessage = "Unpacking $clean..."))
+                            }
+                        }
+                        e = z7.nextEntry
+                    }
+                }
+            }
+            "tar", "tar.gz", "tar.xz", "tar.bz2", "tar.zst" -> {
+                val baseStream = BufferedInputStream(FileInputStream(archiveFile), 1024 * 1024)
+                val decompStream: InputStream = when (kind) {
+                    "tar.gz" -> GzipCompressorInputStream(baseStream)
+                    "tar.xz" -> XZInputStream(baseStream)
+                    "tar.bz2" -> BZip2CompressorInputStream(baseStream)
+                    "tar.zst" -> ZstdInputStream(baseStream)
+                    else -> baseStream
+                }
+                TarArchiveInputStream(decompStream).use { tin ->
+                    var e = tin.nextEntry
+                    var idx = 0
+                    while (e != null) {
+                        if (e.isFile) {
+                            val clean = File(e.name).name
+                            if (clean.isNotEmpty() && !clean.startsWith("..")) {
+                                val outF = File(destDir, clean)
+                                FileOutputStream(outF).use { fos ->
+                                    var n: Int
+                                    while (tin.read(buf).also { n = it } > 0) fos.write(buf, 0, n)
+                                }
+                                idx++
+                                onProgress(ZipExtractionProgress(isExtracting = true, currentFile = clean, filesExtracted = idx, percent = minOf(basePct + spanPct, basePct + idx * 2), statusMessage = "Unpacking $clean..."))
+                            }
+                        }
+                        e = tin.nextEntry
+                    }
+                }
+            }
+            "gz", "xz", "bz2", "zst" -> {
+                val outName = stripSingleCompressionExt(archiveFile.name).removePrefix("_input_")
+                val outF = File(destDir, outName)
+                val baseStream = BufferedInputStream(FileInputStream(archiveFile), 1024 * 1024)
+                val dec: InputStream = when (kind) {
+                    "gz" -> GzipCompressorInputStream(baseStream)
+                    "xz" -> XZInputStream(baseStream)
+                    "bz2" -> BZip2CompressorInputStream(baseStream)
+                    else -> ZstdInputStream(baseStream)
+                }
+                dec.use { inp ->
+                    FileOutputStream(outF).use { fos ->
+                        var n: Int
+                        while (inp.read(buf).also { n = it } > 0) fos.write(buf, 0, n)
+                    }
+                }
+                if (isNestedArchiveFileName(outF.name)) {
+                    val sig = FileInputStream(outF).use { s ->
+                        val h = ByteArray(8)
+                        val r = s.read(h)
+                        if (r > 0) h.copyOf(r) else ByteArray(0)
+                    }
+                    extractArchiveFile(outF, destDir, detectArchiveKind(outF.name, sig), onLog, onProgress, basePct, spanPct)
+                    try { outF.delete() } catch (_: Exception) {}
+                }
+            }
+        }
+    }
+
+    private fun unpackNestedArchivesInDir(
+        dir: File,
+        onLog: (String) -> Unit,
+        onProgress: (ZipExtractionProgress) -> Unit,
+        maxDepth: Int
+    ) {
+        for (depth in 0 until maxDepth) {
+            val nested = dir.walkTopDown()
+                .filter { it.isFile && isNestedArchiveFileName(it.name) }
+                .toList()
+            if (nested.isEmpty()) break
+            for (nf in nested) {
+                try {
+                    val sig = FileInputStream(nf).use { s ->
+                        val h = ByteArray(8)
+                        val r = s.read(h)
+                        if (r > 0) h.copyOf(r) else ByteArray(0)
+                    }
+                    val k = detectArchiveKind(nf.name, sig)
+                    onLog("↻ Unpacking nested archive ${nf.name}...")
+                    extractArchiveFile(nf, nf.parentFile ?: dir, k, onLog, onProgress, basePct = 62, spanPct = 8)
+                    nf.delete()
+                } catch (e: Exception) {
+                    onLog("Note: Skipped nested ${nf.name} (${e.message})")
+                }
+            }
         }
     }
 
@@ -2075,7 +2340,8 @@ object RomZipExtractor {
         wipeSuper: Boolean = false,
         wipeData: Boolean = false,
         rebootAfterFlash: Boolean = false,
-        rebootTarget: String = "system"
+        rebootTarget: String = "system",
+        deleteLogicalPartitions: Set<String> = emptySet()
     ): List<FlashTask> {
         val tasks = mutableListOf<FlashTask>()
         var id = 1
@@ -2222,7 +2488,7 @@ object RomZipExtractor {
         val superEmpty = images.firstOrNull { it.name.equals("super_empty.img", ignoreCase = true) || it.stem == "super_empty" }
         val hasLogical = images.any { f -> f.stem in logicalOrder }
 
-        if (hasLogical || superImg != null || superEmpty != null) {
+        if (hasLogical || superImg != null || superEmpty != null || deleteLogicalPartitions.isNotEmpty()) {
             tasks.add(
                 FlashTask(
                     id = id++,
@@ -2231,6 +2497,28 @@ object RomZipExtractor {
                     phase = FlashingPhase.FASTBOOTD_TRANSITION
                 )
             )
+
+            // User-selected Port ROM cleanup: delete selected unused logical partitions right after entering FastbootD
+            for (rawPart in deleteLogicalPartitions) {
+                val p = rawPart.trim().lowercase()
+                if (p.isBlank()) continue
+                val targets = if (p.endsWith("_a") || p.endsWith("_b")) {
+                    listOf(p)
+                } else {
+                    listOf("${p}_a", "${p}_b", p)
+                }
+                for (delTarget in targets) {
+                    tasks.add(
+                        FlashTask(
+                            id = id++,
+                            type = TaskType.DELETE_LOGICAL,
+                            rawCommandLine = "fastboot delete-logical-partition $delTarget",
+                            partition = delTarget,
+                            phase = FlashingPhase.LOGICAL_DYNAMIC
+                        )
+                    )
+                }
+            }
 
             // Only wipe-super when a device-matched super_empty image exists in the ROM or user overrides.
             if (superImg == null && superEmpty != null && (wipeSuper || superEmpty.uri != null || superEmpty.size > 0L)) {
@@ -2305,12 +2593,17 @@ object RomZipExtractor {
             )
         }
         if (rebootAfterFlash) {
-            val isBootloaderTarget = rebootTarget.equals("bootloader", ignoreCase = true)
+            val cleanTarget = rebootTarget.lowercase().trim()
+            val (rebootType, rebootCmd) = when (cleanTarget) {
+                "bootloader" -> TaskType.REBOOT_BOOTLOADER to "fastboot reboot bootloader"
+                "recovery" -> TaskType.REBOOT_RECOVERY to "fastboot reboot recovery"
+                else -> TaskType.REBOOT to "fastboot reboot"
+            }
             tasks.add(
                 FlashTask(
                     id = id,
-                    type = if (isBootloaderTarget) TaskType.REBOOT_BOOTLOADER else TaskType.REBOOT,
-                    rawCommandLine = if (isBootloaderTarget) "fastboot reboot bootloader" else "fastboot reboot",
+                    type = rebootType,
+                    rawCommandLine = rebootCmd,
                     phase = FlashingPhase.FINALIZATION
                 )
             )
@@ -2326,7 +2619,8 @@ object RomZipExtractor {
         wipeSuper: Boolean = false,
         wipeData: Boolean = false,
         rebootAfterFlash: Boolean = false,
-        rebootTarget: String = "system"
+        rebootTarget: String = "system",
+        deleteLogicalPartitions: Set<String> = emptySet()
     ): List<FlashTask> {
         return generateSequenceFromImages(
             images = files.map { PartitionImageSource(it.name, it.toUri(), it.length()) },
@@ -2334,7 +2628,8 @@ object RomZipExtractor {
             wipeSuper = wipeSuper,
             wipeData = wipeData,
             rebootAfterFlash = rebootAfterFlash,
-            rebootTarget = rebootTarget
+            rebootTarget = rebootTarget,
+            deleteLogicalPartitions = deleteLogicalPartitions
         )
     }
 }
