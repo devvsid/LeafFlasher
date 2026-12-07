@@ -12,11 +12,7 @@ import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -66,8 +62,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
 import com.sid_imp.leaf.ui.MainViewModel
 import com.sid_imp.leaf.ui.components.DeviceStatusCard
 import com.sid_imp.leaf.ui.components.LeafLogo
@@ -388,36 +382,19 @@ fun MainAppScreen(viewModel: MainViewModel) {
                             .padding(5.dp)
                     ) {
                         val tabWidth = maxWidth / tabs.size
-                        // Mochy-Music inspired stretching pill: lead edge sprints ahead, trail edge catches up smoothly
-                        val pillStart = remember { Animatable(selectedIndex.toFloat()) }
-                        val pillEnd = remember { Animatable((selectedIndex + 1).toFloat()) }
-                        val prevTabIndex = remember { mutableIntStateOf(selectedIndex) }
-                        LaunchedEffect(selectedIndex) {
-                            val prev = prevTabIndex.intValue
-                            prevTabIndex.intValue = selectedIndex
-                            val leadSpec = spring<Float>(dampingRatio = 0.82f, stiffness = 700f)
-                            val trailSpec = spring<Float>(dampingRatio = 0.82f, stiffness = 320f)
-                            val targetStart = selectedIndex.toFloat()
-                            val targetEnd = (selectedIndex + 1).toFloat()
-                            if (selectedIndex >= prev) {
-                                coroutineScope {
-                                    launch { pillEnd.animateTo(targetEnd, leadSpec) }
-                                    launch { pillStart.animateTo(targetStart, trailSpec) }
-                                }
-                            } else {
-                                coroutineScope {
-                                    launch { pillStart.animateTo(targetStart, leadSpec) }
-                                    launch { pillEnd.animateTo(targetEnd, trailSpec) }
-                                }
-                            }
-                        }
-                        val leftFrac = minOf(pillStart.value, pillEnd.value)
-                        val widthFrac = kotlin.math.abs(pillEnd.value - pillStart.value).coerceAtLeast(1f)
+                        val indicatorOffset by animateDpAsState(
+                            targetValue = tabWidth * selectedIndex,
+                            animationSpec = spring(
+                                dampingRatio = 0.82f,
+                                stiffness = 460f
+                            ),
+                            label = "dockSliderOffset"
+                        )
 
                         Box(
                             modifier = Modifier
-                                .offset(x = tabWidth * leftFrac)
-                                .width(tabWidth * widthFrac)
+                                .offset(x = indicatorOffset)
+                                .width(tabWidth)
                                 .fillMaxHeight()
                                 .clip(CircleShape)
                                 .background(activePillColor)
@@ -513,18 +490,13 @@ fun MainAppScreen(viewModel: MainViewModel) {
                 targetState = selectedTab,
                 transitionSpec = {
                     val forward = targetState.ordinal >= initialState.ordinal
-                    val openEasing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
-                    val closeEasing = CubicBezierEasing(0.4f, 0f, 0.1f, 1f)
-                    (fadeIn(tween(240, easing = openEasing)) +
-                        scaleIn(initialScale = 0.98f, animationSpec = tween(260, easing = openEasing)) +
-                        slideInHorizontally(tween(260, easing = openEasing)) { w ->
-                            if (forward) w / 14 else -w / 14
-                        }).togetherWith(
-                        fadeOut(tween(140, easing = closeEasing)) +
-                            scaleOut(targetScale = 0.985f, animationSpec = tween(150, easing = closeEasing)) +
-                            slideOutHorizontally(tween(150, easing = closeEasing)) { w ->
-                                if (forward) -w / 16 else w / 16
-                            }
+                    val enterEasing = androidx.compose.animation.core.CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+                    (fadeIn(tween(240, easing = enterEasing)) + slideInHorizontally(tween(250, easing = enterEasing)) { w ->
+                        if (forward) w / 16 else -w / 16
+                    }).togetherWith(
+                        fadeOut(tween(130, easing = FastOutSlowInEasing)) + slideOutHorizontally(tween(140, easing = FastOutSlowInEasing)) { w ->
+                            if (forward) -w / 16 else w / 16
+                        }
                     )
                 },
                 modifier = Modifier
