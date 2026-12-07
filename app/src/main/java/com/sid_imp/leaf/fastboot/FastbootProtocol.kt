@@ -293,7 +293,7 @@ class FastbootUsbDevice(
                     bytesUploaded += readNow
 
                     val now = System.currentTimeMillis()
-                    if (now - lastProgressEmitMs >= 100L || bytesUploaded >= totalBytes) {
+                    if (now - lastProgressEmitMs >= 55L || bytesUploaded >= totalBytes) {
                         lastProgressEmitMs = now
                         progressCallback(bytesUploaded, totalBytes)
                     }

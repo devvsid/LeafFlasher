@@ -20,6 +20,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.lang.ref.WeakReference
 
@@ -28,7 +30,7 @@ class FastbootUsbManager(private val context: Context) {
     companion object {
         private const val TAG = "LeafUsbManager"
         const val ACTION_USB_PERMISSION = "com.sid_imp.leaf.USB_PERMISSION"
-        private const val PERMISSION_COOLDOWN_MS = 5000L
+        private const val PERMISSION_COOLDOWN_MS = 15000L
         private const val RETRY_COOLDOWN_MS = 2500L
 
         private val MTK_NON_FASTBOOT_PIDS = setOf(
@@ -114,10 +116,12 @@ class FastbootUsbManager(private val context: Context) {
 
     private var isReceiverRegistered = false
     private val lock = Any()
+    private val connectMutex = Mutex()
     private val permissionCooldownUntil = mutableMapOf<Int, Long>()
     private val retryCooldownUntil = mutableMapOf<Int, Long>()
     private var connectionProbeJob: Job? = null
     @Volatile private var pendingProbeDeviceId: Int? = null
+    @Volatile private var isReconnectionWaitActive: Boolean = false
     private var missingPollCount = 0
     private var lastDiagMessage = ""
     private var lastDiagTimeMs = 0L
@@ -161,9 +165,15 @@ class FastbootUsbManager(private val context: Context) {
                             if (isGranted && targetDev != null) {
                                 permissionCooldownUntil.remove(targetDev.deviceId)
                                 retryCooldownUntil.remove(targetDev.deviceId)
-                                connectToUsbDevice(targetDev)
+                                if (!isReconnectionWaitActive) {
+                                    connectToUsbDevice(targetDev)
+                                }
+                                Unit
                             } else if (isGranted) {
-                                scanForConnectedDevices(userTriggered = false)
+                                if (!isReconnectionWaitActive) {
+                                    scanForConnectedDevices(userTriggered = false)
+                                }
+                                Unit
                             } else {
                                 Log.w(TAG, "USB permission denied for ${device?.deviceName}")
                                 logDiag("Note: USB permission denied — tap status card to retry", force = true)
@@ -183,9 +193,10 @@ class FastbootUsbManager(private val context: Context) {
                                 intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
                             }
                             device?.let {
-                                permissionCooldownUntil.remove(it.deviceId)
-                                retryCooldownUntil.remove(it.deviceId)
-                                handleDeviceAttached(it)
+                                if (!isReconnectionWaitActive) {
+                                    retryCooldownUntil.remove(it.deviceId)
+                                    handleDeviceAttached(it)
+                                }
                             }
                         } catch (e: Exception) {
                             Log.e(TAG, "Error in device attach", e)
@@ -304,6 +315,7 @@ class FastbootUsbManager(private val context: Context) {
     }
 
     fun scanForConnectedDevices(userTriggered: Boolean = false) {
+        if (isReconnectionWaitActive && !userTriggered) return
         try {
             if (userTriggered) {
                 // Only manual scans reset cooldowns & stalled probes; passive onResume() must not cancel an active dialog
@@ -410,7 +422,8 @@ class FastbootUsbManager(private val context: Context) {
     }
 
     fun onDeviceAttached(device: UsbDevice) {
-        handleDeviceAttached(device, forcePermissionPrompt = true)
+        if (isReconnectionWaitActive) return
+        handleDeviceAttached(device, forcePermissionPrompt = !usbManager.hasPermission(device))
     }
 
     private fun requestUsbPermission(device: UsbDevice, force: Boolean = false) {
@@ -605,8 +618,12 @@ class FastbootUsbManager(private val context: Context) {
     private suspend fun connectAndVerifyDevice(
         device: UsbDevice,
         keepReconnectingOnFail: Boolean = false
-    ): FastbootUsbDevice? {
-        val match = findFastbootInterface(device) ?: return null
+    ): FastbootUsbDevice? = connectMutex.withLock {
+        val existing = _deviceFlow.value as? FastbootUsbDevice
+        if (existing != null && existing.isConnected && existing.usbDevice.deviceId == device.deviceId) {
+            return@withLock existing
+        }
+        val match = findFastbootInterface(device) ?: return@withLock null
         val intf = match.usbInterface
 
         var connection = usbManager.openDevice(device)
@@ -617,7 +634,7 @@ class FastbootUsbManager(private val context: Context) {
         if (connection == null) {
             retryCooldownUntil[device.deviceId] = System.currentTimeMillis() + RETRY_COOLDOWN_MS
             logDiag("Note: Cannot open USB device (check OTG permission or replug)")
-            return null
+            return@withLock null
         }
 
         if (match.configurationToSelect != null) {
@@ -635,7 +652,7 @@ class FastbootUsbManager(private val context: Context) {
             try { connection.close() } catch (_: Exception) {}
             retryCooldownUntil[device.deviceId] = System.currentTimeMillis() + RETRY_COOLDOWN_MS
             logDiag("Note: USB interface busy — close Termux or other USB app and replug OTG")
-            return null
+            return@withLock null
         }
 
         val fastbootUsb = FastbootUsbDevice(
@@ -668,7 +685,7 @@ class FastbootUsbManager(private val context: Context) {
                 _deviceInfoFlow.value = null
                 _modeFlow.value = FastbootMode.DISCONNECTED
             }
-            return null
+            return@withLock null
         }
 
         synchronized(lock) {
@@ -682,7 +699,7 @@ class FastbootUsbManager(private val context: Context) {
             _deviceInfoFlow.value = info
             _modeFlow.value = info.mode
         }
-        return fastbootUsb
+        return@withLock fastbootUsb
     }
 
     private suspend fun connectAndVerifyAdbDevice(
@@ -855,8 +872,10 @@ class FastbootUsbManager(private val context: Context) {
         disconnect(keepReconnectingState = true)
 
         val startTime = System.currentTimeMillis()
+        isReconnectionWaitActive = true
         permissionCooldownUntil.clear()
         retryCooldownUntil.clear()
+        try {
 
         // Allow previous bootloader/recovery USB session to drop cleanly before grabbing new enumeration
         while (System.currentTimeMillis() - startTime < minResettleDelayMs) {
@@ -915,6 +934,9 @@ class FastbootUsbManager(private val context: Context) {
 
         _modeFlow.value = FastbootMode.DISCONNECTED
         null
+        } finally {
+            isReconnectionWaitActive = false
+        }
     }
 
     suspend fun waitForAnyReconnection(
@@ -929,8 +951,10 @@ class FastbootUsbManager(private val context: Context) {
         disconnect(keepReconnectingState = true)
 
         val startTime = System.currentTimeMillis()
+        isReconnectionWaitActive = true
         permissionCooldownUntil.clear()
         retryCooldownUntil.clear()
+        try {
 
         while (System.currentTimeMillis() - startTime < minResettleDelayMs) {
             val stillPresent = previousDeviceId != null && try {
@@ -999,5 +1023,8 @@ class FastbootUsbManager(private val context: Context) {
 
         _modeFlow.value = FastbootMode.DISCONNECTED
         FastbootMode.DISCONNECTED
+        } finally {
+            isReconnectionWaitActive = false
+        }
     }
 }
