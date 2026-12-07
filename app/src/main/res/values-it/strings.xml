@@ -148,7 +148,7 @@
     <string name="ui_clear">Chiaro</string>
     <string name="ui_quick_recovery_actions">Azioni di ripristino rapido</string>
     <string name="ui_enter_sideload">Inserisci il carico laterale</string>
-    <string name="ui_reboot_recovery">Riavviare il ripristino</string>
+    <string name="ui_reboot_recovery">Riavvia in Recovery</string>
     <string name="ui_reboot_system">Riavvia il sistema</string>
     <string name="ui_cancel_sideload">Annulla caricamento laterale</string>
     <string name="ui_command_runner">Corridore di comando</string>

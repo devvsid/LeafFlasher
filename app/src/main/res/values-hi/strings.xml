@@ -148,7 +148,7 @@
     <string name="ui_clear">स्पष्ट</string>
     <string name="ui_quick_recovery_actions">त्वरित पुनर्प्राप्ति क्रियाएँ</string>
     <string name="ui_enter_sideload">साइडलोड दर्ज करें</string>
-    <string name="ui_reboot_recovery">रिबूट रिकवरी</string>
+    <string name="ui_reboot_recovery">रिकवरी में रीबूट</string>
     <string name="ui_reboot_system">रिबूट प्रणाली</string>
     <string name="ui_cancel_sideload">साइडलोड रद्द करें</string>
     <string name="ui_command_runner">कमांड रनर</string>

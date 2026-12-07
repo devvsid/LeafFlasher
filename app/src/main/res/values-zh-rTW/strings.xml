@@ -148,7 +148,7 @@
     <string name="ui_clear">清除</string>
     <string name="ui_quick_recovery_actions">快速恢復行動</string>
     <string name="ui_enter_sideload">輸入旁載</string>
-    <string name="ui_reboot_recovery">重啟恢復</string>
+    <string name="ui_reboot_recovery">重啟至 Recovery</string>
     <string name="ui_reboot_system">重啟系統</string>
     <string name="ui_cancel_sideload">取消旁載</string>
     <string name="ui_command_runner">命令執行器</string>

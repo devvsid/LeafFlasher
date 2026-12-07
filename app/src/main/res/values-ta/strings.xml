@@ -148,7 +148,7 @@
     <string name="ui_clear">தெளிவு</string>
     <string name="ui_quick_recovery_actions">விரைவான மீட்பு நடவடிக்கைகள்</string>
     <string name="ui_enter_sideload">சைட்லோடை உள்ளிடவும்</string>
-    <string name="ui_reboot_recovery">மீட்டெடுப்பை மீண்டும் துவக்கவும்</string>
+    <string name="ui_reboot_recovery">Recovery-க்கு மறுதொடக்கம்</string>
     <string name="ui_reboot_system">கணினியை மீண்டும் துவக்கவும்</string>
     <string name="ui_cancel_sideload">சைட்லோடை ரத்துசெய்</string>
     <string name="ui_command_runner">கட்டளை ரன்னர்</string>

@@ -148,7 +148,7 @@
     <string name="ui_clear">Xóa</string>
     <string name="ui_quick_recovery_actions">Hành động khôi phục nhanh</string>
     <string name="ui_enter_sideload">Nhập Sideload</string>
-    <string name="ui_reboot_recovery">Khởi động lại phục hồi</string>
+    <string name="ui_reboot_recovery">Khởi động vào Recovery</string>
     <string name="ui_reboot_system">Khởi động lại hệ thống</string>
     <string name="ui_cancel_sideload">Hủy tải phụ</string>
     <string name="ui_command_runner">Người chạy lệnh</string>

@@ -1167,4 +1167,50 @@ class FlashScriptParserTest {
             )
         )
     }
+
+    @Test
+    fun testRebootRecoveryAndUserLogicalDeletesPlan() {
+        val images = listOf(
+            PartitionImageSource("boot.img", null, 32L * 1024 * 1024),
+            PartitionImageSource("system.img", null, 512L * 1024 * 1024),
+            PartitionImageSource("vendor.img", null, 256L * 1024 * 1024)
+        )
+        val tasks = RomZipExtractor.generateSequenceFromImages(
+            images = images,
+            targetSlot = "a",
+            rebootAfterFlash = true,
+            rebootTarget = "recovery",
+            deleteLogicalPartitions = setOf("product", "mi_ext")
+        )
+        assertTrue(tasks.any { it.type == TaskType.REBOOT_RECOVERY && it.rawCommandLine == "fastboot reboot recovery" })
+        val fbIdx = tasks.indexOfFirst { it.type == TaskType.REBOOT_FASTBOOT }
+        assertTrue(fbIdx >= 0)
+        val delTasks = tasks.filter { it.type == TaskType.DELETE_LOGICAL }
+        assertEquals(6, delTasks.size) // product_a, product_b, product, mi_ext_a, mi_ext_b, mi_ext
+        assertTrue(delTasks.all { tasks.indexOf(it) > fbIdx && it.phase == FlashingPhase.LOGICAL_DYNAMIC })
+    }
+
+    @Test
+    fun testSamePhaseFailsafeResumeDoesNotCrossBootloaderBoundary() {
+        val images = listOf(
+            PartitionImageSource("boot.img", null, 32L * 1024 * 1024),
+            PartitionImageSource("dtbo.img", null, 8L * 1024 * 1024),
+            PartitionImageSource("vbmeta.img", null, 8192L),
+            PartitionImageSource("system.img", null, 512L * 1024 * 1024),
+            PartitionImageSource("vendor.img", null, 256L * 1024 * 1024),
+            PartitionImageSource("product.img", null, 256L * 1024 * 1024)
+        )
+        val tasks = RomZipExtractor.generateSequenceFromImages(
+            images = images,
+            targetSlot = "a"
+        )
+        val fdFirst = tasks.indexOfFirst { it.phase == FlashingPhase.LOGICAL_DYNAMIC }
+        assertTrue(fdFirst > 0)
+        val stoppedAtStep2OfFastbootd = fdFirst + 1
+        val phaseFirst = tasks.indexOfFirst { it.phase == tasks[stoppedAtStep2OfFastbootd].phase }
+        val safeResumeIdx = maxOf(phaseFirst, stoppedAtStep2OfFastbootd - 2)
+        // Must clamp strictly inside FastbootD and never rewind back to Bootloader
+        assertEquals(fdFirst, safeResumeIdx)
+        assertEquals(FlashingPhase.LOGICAL_DYNAMIC, tasks[safeResumeIdx].phase)
+    }
 }

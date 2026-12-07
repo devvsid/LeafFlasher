@@ -148,7 +148,7 @@
     <string name="ui_clear">پاک کردن</string>
     <string name="ui_quick_recovery_actions">اقدامات بازیابی سریع</string>
     <string name="ui_enter_sideload">وارد Sideload شوید</string>
-    <string name="ui_reboot_recovery">راه اندازی مجدد بازیابی</string>
+    <string name="ui_reboot_recovery">راه‌اندازی مجدد به ریکاوری</string>
     <string name="ui_reboot_system">سیستم راه اندازی مجدد</string>
     <string name="ui_cancel_sideload">لغو Sideload</string>
     <string name="ui_command_runner">Command Runner</string>

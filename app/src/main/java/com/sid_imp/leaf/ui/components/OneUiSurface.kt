@@ -398,6 +398,11 @@ private fun OneUiOverlayLayer(entry: OneUiOverlayEntry) {
                 .systemBarsPadding()
                 .displayCutoutPadding()
                 .imePadding()
+                .clickable(
+                    interactionSource = scrimInteraction,
+                    indication = null,
+                    onClick = { triggerDismiss {} }
+                )
                 .padding(
                     horizontal = effectiveHPadding,
                     vertical = effectiveVPadding
@@ -574,6 +579,11 @@ fun AnchoredDialog(
                 modifier = Modifier
                     .fillMaxSize()
                     .imePadding()
+                    .clickable(
+                        interactionSource = scrimInteraction,
+                        indication = null,
+                        onClick = { triggerDismiss {} }
+                    )
                     .padding(horizontal = effectiveHPadding, vertical = effectiveVPadding),
                 contentAlignment = Alignment.Center
             ) {

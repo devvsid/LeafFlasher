@@ -148,7 +148,7 @@
     <string name="ui_clear">Jelas</string>
     <string name="ui_quick_recovery_actions">Tindakan Pemulihan Pantas</string>
     <string name="ui_enter_sideload">Masukkan Sideload</string>
-    <string name="ui_reboot_recovery">But semula Pemulihan</string>
+    <string name="ui_reboot_recovery">But semula ke Recovery</string>
     <string name="ui_reboot_system">Sistem But semula</string>
     <string name="ui_cancel_sideload">Batalkan Sideload</string>
     <string name="ui_command_runner">Pelari Perintah</string>

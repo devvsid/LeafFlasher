@@ -16,6 +16,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -136,8 +137,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _rebootAfterFlash = MutableStateFlow(true)
     val rebootAfterFlash: StateFlow<Boolean> = _rebootAfterFlash.asStateFlow()
 
-    private val _postFlashRebootTarget = MutableStateFlow("system") // "system", "bootloader"
+    private val _postFlashRebootTarget = MutableStateFlow("system") // "system", "bootloader", "recovery"
     val postFlashRebootTarget: StateFlow<String> = _postFlashRebootTarget.asStateFlow()
+
+    private val _excludedPartitionStems = MutableStateFlow<Set<String>>(emptySet())
+    val excludedPartitionStems: StateFlow<Set<String>> = _excludedPartitionStems.asStateFlow()
+
+    private val _selectedLogicalDeletes = MutableStateFlow<Set<String>>(emptySet())
+    val selectedLogicalDeletes: StateFlow<Set<String>> = _selectedLogicalDeletes.asStateFlow()
+
+    private val _pendingUnknownOverride = MutableStateFlow<PartitionFileOverride?>(null)
+    val pendingUnknownOverride: StateFlow<PartitionFileOverride?> = _pendingUnknownOverride.asStateFlow()
+
+    private val _resumeCheckpoint = MutableStateFlow<FlashResumeCheckpoint?>(null)
+    val resumeCheckpoint: StateFlow<FlashResumeCheckpoint?> = _resumeCheckpoint.asStateFlow()
+
+    val failureDiagnostic: StateFlow<FlashFailureDiagnostic?> = flashExecutor.lastFailureDiagnostic
 
     private val _partitionOverrides = MutableStateFlow<List<PartitionFileOverride>>(emptyList())
     val partitionOverrides: StateFlow<List<PartitionFileOverride>> = _partitionOverrides.asStateFlow()
@@ -405,15 +420,81 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _postFlashRebootTarget.value = "system"
         _wipeDataEnabled.value = false
         _disableVbmetaVerity.value = false
+        _excludedPartitionStems.value = emptySet()
+        _selectedLogicalDeletes.value = emptySet()
+        _pendingUnknownOverride.value = null
+        _resumeCheckpoint.value = null
     }
 
     fun setPostFlashRebootOption(enabled: Boolean, target: String = _postFlashRebootTarget.value) {
         _rebootAfterFlash.value = enabled
-        _postFlashRebootTarget.value =
-            if (target.equals("bootloader", ignoreCase = true)) "bootloader" else "system"
+        _postFlashRebootTarget.value = when (target.lowercase().trim()) {
+            "bootloader" -> "bootloader"
+            "recovery" -> "recovery"
+            else -> "system"
+        }
         if (basePartitionImages.isNotEmpty() || baseScriptTasks != null) {
             rebuildActiveTasks()
         }
+    }
+
+    fun isKnownPartitionStem(stem: String): Boolean {
+        val clean = stem.lowercase().trim()
+        if (clean.isBlank()) return false
+        if (clean in getSuggestedPartitionTargets()) return true
+        return clean == "super" || clean == "super_empty" ||
+            clean.startsWith("vbmeta_") || clean.startsWith("my_") ||
+            clean in setOf(
+                "apusys", "ccu", "connsys_bt", "connsys_gnss", "connsys_wifi",
+                "dpm", "gpueb", "gz", "lk", "logo", "mcf_ota", "mcupm",
+                "pi_img", "scp", "spmfw", "sspm", "tee", "vcp", "preloader",
+                "xbl_config", "xbl_ramdump", "aop_config", "cam_vpu1", "cam_vpu2", "cam_vpu3",
+                "multiimgoem", "spunvm", "storsec", "cpucp", "audio_dsp", "md1img",
+                "shrm", "imagefv", "featenabler", "uefisecapp", "qupfw", "hyp", "tz", "devcfg"
+            )
+    }
+
+    fun getDeletableLogicalCandidates(): List<String> = listOf(
+        "product", "system_ext", "odm", "odm_dlkm", "vendor_dlkm",
+        "system_dlkm", "mi_ext", "my_product", "my_heytap",
+        "my_stock", "my_preload", "my_bigball", "my_carrier", "my_region"
+    )
+
+    fun togglePartitionExclusion(stem: String) {
+        val clean = stem.lowercase().trim()
+        if (clean.isBlank()) return
+        val cur = _excludedPartitionStems.value.toMutableSet()
+        if (clean in cur) cur.remove(clean) else cur.add(clean)
+        _excludedPartitionStems.value = cur
+        rebuildActiveTasks()
+        val count = cur.size
+        flashExecutor.addLog(
+            if (clean in cur) "Excluded $clean.img from ROM flash ($count excluded)"
+            else "Included $clean.img in ROM flash ($count excluded)"
+        )
+    }
+
+    fun toggleLogicalPartitionDelete(stem: String) {
+        val clean = stem.lowercase().trim()
+        if (clean.isBlank()) return
+        val cur = _selectedLogicalDeletes.value.toMutableSet()
+        if (clean in cur) cur.remove(clean) else cur.add(clean)
+        _selectedLogicalDeletes.value = cur
+        rebuildActiveTasks()
+        flashExecutor.addLog(
+            if (clean in cur) "Marked logical partition '$clean' for deletion in FastbootD"
+            else "Unmarked logical partition '$clean' from deletion"
+        )
+    }
+
+    fun confirmPendingUnknownOverride(targetPartition: String) {
+        val pending = _pendingUnknownOverride.value ?: return
+        _pendingUnknownOverride.value = null
+        remapPartitionOverride(pending.id, targetPartition)
+    }
+
+    fun dismissPendingUnknownOverride() {
+        _pendingUnknownOverride.value = null
     }
 
     fun setSelectedRomSlot(slot: String) {
@@ -483,17 +564,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     current.removeAll { it.targetStem == targetStem }
 
-                    current.add(
-                        PartitionFileOverride(
-                            id = id,
-                            targetStem = targetStem,
-                            fileName = safeName,
-                            fileSize = destFile.length(),
-                            cachedFile = destFile,
-                            uri = Uri.fromFile(destFile)
-                        )
+                    val newOverride = PartitionFileOverride(
+                        id = id,
+                        targetStem = targetStem,
+                        fileName = safeName,
+                        fileSize = destFile.length(),
+                        cachedFile = destFile,
+                        uri = Uri.fromFile(destFile)
                     )
+                    current.add(newOverride)
                     addedCount++
+                    if (!isKnownPartitionStem(targetStem) && _pendingUnknownOverride.value == null) {
+                        _pendingUnknownOverride.value = newOverride
+                    }
                 }
 
                 if (addedCount > 0) {
@@ -657,6 +740,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun rebuildActiveTasks() {
         val (effectiveImages, overrideStems) = buildEffectiveImages()
+        val excluded = _excludedPartitionStems.value
+        val activeImages = if (excluded.isEmpty()) effectiveImages else effectiveImages.filterNot { it.stem in excluded }
+        val deletes = _selectedLogicalDeletes.value
 
         val scriptBase = baseScriptTasks
         if (scriptBase != null) {
@@ -667,7 +753,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             _parsedTasks.value = finalTasks
             updateAnalysis(finalTasks)
-            _hasVbmetaPartition.value = computeHasVbmetaPartition(effectiveImages, finalTasks)
+            _hasVbmetaPartition.value = computeHasVbmetaPartition(activeImages, finalTasks)
             _extractedPartitions.value = RomZipExtractor.buildExtractedPartitionInventory(
                 images = effectiveImages,
                 plannedTasks = finalTasks,
@@ -677,14 +763,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         if (basePartitionImages.isNotEmpty()) {
-            val hasSuperEmpty = effectiveImages.any { it.stem == "super_empty" }
+            val hasSuperEmpty = activeImages.any { it.stem == "super_empty" }
             val generatedTasks = RomZipExtractor.generateSequenceFromImages(
-                images = effectiveImages,
+                images = activeImages,
                 targetSlot = _selectedRomSlot.value,
                 wipeSuper = hasSuperEmpty,
                 wipeData = _wipeDataEnabled.value,
                 rebootAfterFlash = _rebootAfterFlash.value,
-                rebootTarget = _postFlashRebootTarget.value
+                rebootTarget = _postFlashRebootTarget.value,
+                deleteLogicalPartitions = deletes
             )
             val finalTasks = FlashScriptParser.applyVbmetaVerityOption(
                 tasks = generatedTasks,
@@ -692,7 +779,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             _parsedTasks.value = finalTasks
             updateAnalysis(finalTasks)
-            _hasVbmetaPartition.value = computeHasVbmetaPartition(effectiveImages, finalTasks)
+            _hasVbmetaPartition.value = computeHasVbmetaPartition(activeImages, finalTasks)
             _extractedPartitions.value = RomZipExtractor.buildExtractedPartitionInventory(
                 images = effectiveImages,
                 plannedTasks = finalTasks,
@@ -923,6 +1010,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        // 4b. Exclude user-skipped extracted image partitions
+        val excludedStems = _excludedPartitionStems.value
+        if (excludedStems.isNotEmpty()) {
+            mutable.removeAll { task ->
+                if (task.type != TaskType.FLASH) return@removeAll false
+                val stem = FlashScriptParser.normalizePartitionStem(task.partition.ifBlank { task.fileName })
+                stem in excludedStems
+            }
+        }
+
+        // 4c. Inject user-selected Port ROM logical partition deletions inside FastbootD
+        val logicalDeletes = _selectedLogicalDeletes.value
+        if (logicalDeletes.isNotEmpty()) {
+            var fbIdx = mutable.indexOfFirst { it.type == TaskType.REBOOT_FASTBOOT }
+            if (fbIdx < 0) {
+                val firstLogicalIdx = mutable.indexOfFirst {
+                    it.type == TaskType.FLASH &&
+                        (it.phase == FlashingPhase.LOGICAL_DYNAMIC || FlashExecutor.isLogicalPartitionTarget(it.partition))
+                }
+                val insertRebootAt = if (firstLogicalIdx >= 0) firstLogicalIdx else mutable.size
+                mutable.add(
+                    insertRebootAt,
+                    FlashTask(
+                        id = 0,
+                        type = TaskType.REBOOT_FASTBOOT,
+                        rawCommandLine = "fastboot reboot fastboot",
+                        phase = FlashingPhase.FASTBOOTD_TRANSITION
+                    )
+                )
+                fbIdx = insertRebootAt
+            }
+            val delTasks = mutableListOf<FlashTask>()
+            for (rawPart in logicalDeletes) {
+                val p = rawPart.trim().lowercase()
+                if (p.isBlank()) continue
+                val targets = if (p.endsWith("_a") || p.endsWith("_b")) listOf(p) else listOf("${p}_a", "${p}_b", p)
+                for (delTarget in targets) {
+                    delTasks.add(
+                        FlashTask(
+                            id = 0,
+                            type = TaskType.DELETE_LOGICAL,
+                            rawCommandLine = "fastboot delete-logical-partition $delTarget",
+                            partition = delTarget,
+                            phase = FlashingPhase.LOGICAL_DYNAMIC
+                        )
+                    )
+                }
+            }
+            mutable.addAll(fbIdx + 1, delTasks)
+        }
+
         // 5. Normalize Wipe Data tasks according to user's Wipe Data checkbox
         mutable.removeAll { task ->
             task.type == TaskType.WIPE ||
@@ -941,12 +1079,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         // 6. Append Post-Flash Reboot ONLY if user toggled Reboot After Flash ON
         if (_rebootAfterFlash.value) {
-            val isBootloaderTarget = _postFlashRebootTarget.value.equals("bootloader", ignoreCase = true)
+            val cleanTarget = _postFlashRebootTarget.value.lowercase().trim()
+            val (rebootType, rebootCmd) = when (cleanTarget) {
+                "bootloader" -> TaskType.REBOOT_BOOTLOADER to "fastboot reboot bootloader"
+                "recovery" -> TaskType.REBOOT_RECOVERY to "fastboot reboot recovery"
+                else -> TaskType.REBOOT to "fastboot reboot"
+            }
             mutable.add(
                 FlashTask(
                     id = 0,
-                    type = if (isBootloaderTarget) TaskType.REBOOT_BOOTLOADER else TaskType.REBOOT,
-                    rawCommandLine = if (isBootloaderTarget) "fastboot reboot bootloader" else "fastboot reboot",
+                    type = rebootType,
+                    rawCommandLine = rebootCmd,
                     phase = FlashingPhase.FINALIZATION
                 )
             )
@@ -1331,25 +1474,120 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return dev
     }
 
-    fun startFlashingScript() {
+    fun startFlashingScript(startIndex: Int = 0) {
         requireFastbootDevice("Flash") ?: run {
             showWorkspaceBanner(false, "Bootloader or Fastbootd not detected")
             return
         }
         dismissWorkspaceBanner()
+        if (startIndex == 0) {
+            _resumeCheckpoint.value = null
+        }
         _isLogExpanded.value = true
         val wipeLabel = if (_wipeDataEnabled.value) "Clean Flash (Wipe Data)" else "Dirty Flash (Keep Data)"
         val avbLabel = if (_disableVbmetaVerity.value) "Disabled (Port ROM)" else "Default (Verified)"
         flashExecutor.addLog("Plan: $wipeLabel • Slot ${_selectedRomSlot.value.uppercase()} • dm-verity: $avbLabel")
         val tasks = _parsedTasks.value
-        flashExecutor.executeTasks(tasks, viewModelScope) { success ->
+        flashExecutor.executeTasks(tasks, viewModelScope, startIndex = startIndex) { success ->
             if (success) {
+                _resumeCheckpoint.value = null
                 RomZipExtractor.cleanupExtractedDirectory(context)
                 File(context.cacheDir, "custom_overrides_backup").deleteRecursively()
                 showWorkspaceBanner(true, "ROM Flashing completed (${_selectedRomSlot.value.uppercase()})")
             } else {
+                val diag = flashExecutor.lastFailureDiagnostic.value
+                if (diag != null && tasks.isNotEmpty()) {
+                    _resumeCheckpoint.value = FlashResumeCheckpoint(
+                        resumeIndex = diag.resumeIndex.coerceIn(0, tasks.lastIndex),
+                        totalSteps = tasks.size,
+                        stoppedStepNumber = (flashExecutor.progressFlow.value.currentStep).coerceAtLeast(1),
+                        stoppedPhase = diag.stoppedPhase,
+                        reason = diag.title.ifBlank { "Interrupted" }
+                    )
+                }
                 val errTxt = flashExecutor.progressFlow.value.statusMessage.ifBlank { "ROM Flashing failed" }
                 showWorkspaceBanner(false, errTxt)
+            }
+        }
+    }
+
+    fun continueFlashingFromCheckpoint() {
+        val cp = _resumeCheckpoint.value ?: return
+        val tasks = _parsedTasks.value
+        if (tasks.isEmpty()) return
+        val safeIdx = cp.resumeIndex.coerceIn(0, tasks.lastIndex)
+        val phaseLabel = if (cp.stoppedPhase == FlashingPhase.LOGICAL_DYNAMIC) "FastbootD Logical" else "Bootloader Firmware"
+        flashExecutor.addLog("▶ Continuing from Step ${safeIdx + 1}/${tasks.size} ($phaseLabel fail-safe)...")
+        startFlashingScript(startIndex = safeIdx)
+    }
+
+    fun resetFlashCheckpoint() {
+        _resumeCheckpoint.value = null
+        flashExecutor.resetProgress()
+        flashExecutor.addLog("Checkpoint cleared • Ready for fresh flash")
+    }
+
+    fun autoFreeLogicalSpaceAndContinue() {
+        val presentLogicalStems = basePartitionImages
+            .filter { it.stem !in _excludedPartitionStems.value }
+            .map { it.stem }
+            .toSet()
+        val extraCleanupCandidates = listOf(
+            "product", "system_ext", "odm_dlkm", "vendor_dlkm", "odm", "mi_ext",
+            "my_product", "my_heytap", "my_stock", "my_preload", "my_bigball"
+        ).filter { it !in presentLogicalStems }
+        val activeSlot = if (_selectedRomSlot.value.equals("b", ignoreCase = true)) "b" else "a"
+        val oppSlot = if (activeSlot == "a") "b" else "a"
+
+        requireFastbootDevice("Auto-Free Space") ?: run {
+            showWorkspaceBanner(false, "Connect device in Bootloader or FastbootD first")
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            flashExecutor.addLog("Auto-Free Space: Clearing unused logical partitions for super...")
+            var dev = usbManager.deviceFlow.value ?: return@launch
+            if (usbManager.modeFlow.value != FastbootMode.FASTBOOTD) {
+                flashExecutor.addLog("Rebooting to FastbootD to clean logical partitions...")
+                dev.reboot("fastboot")
+                val reconnected = usbManager.waitForReconnection(expectedMode = FastbootMode.FASTBOOTD, timeoutMs = 45000L)
+                if (reconnected == null) {
+                    showWorkspaceBanner(false, "Could not enter FastbootD to free space")
+                    return@launch
+                }
+                dev = reconnected
+            }
+            dev.sendCommand("snapshot-update:cancel")
+            for (stem in listOf("system", "system_ext", "product", "vendor", "vendor_dlkm", "odm", "odm_dlkm", "system_dlkm")) {
+                dev.sendCommand("delete-logical-partition:${stem}_$oppSlot")
+            }
+            for (unused in extraCleanupCandidates) {
+                dev.sendCommand("delete-logical-partition:${unused}_$activeSlot")
+                dev.sendCommand("delete-logical-partition:${unused}_$oppSlot")
+                dev.sendCommand("delete-logical-partition:$unused")
+            }
+            flashExecutor.addLog("✓ Dynamic space freed • Resuming ROM flash...")
+            withContext(Dispatchers.Main) {
+                continueFlashingFromCheckpoint()
+            }
+        }
+    }
+
+    fun switchToFastbootdAndContinue() {
+        requireFastbootDevice("FastbootD Switch") ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val dev = usbManager.deviceFlow.value ?: return@launch
+            if (usbManager.modeFlow.value != FastbootMode.FASTBOOTD) {
+                flashExecutor.addLog("Switching device to FastbootD before resuming...")
+                dev.reboot("fastboot")
+                val reconnected = usbManager.waitForReconnection(expectedMode = FastbootMode.FASTBOOTD, timeoutMs = 45000L)
+                if (reconnected == null) {
+                    showWorkspaceBanner(false, "FastbootD reconnection timed out")
+                    return@launch
+                }
+            }
+            withContext(Dispatchers.Main) {
+                continueFlashingFromCheckpoint()
             }
         }
     }
@@ -2605,3 +2843,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 }
+
+data class FlashResumeCheckpoint(
+    val resumeIndex: Int,
+    val totalSteps: Int,
+    val stoppedStepNumber: Int,
+    val stoppedPhase: FlashingPhase,
+    val reason: String = ""
+)

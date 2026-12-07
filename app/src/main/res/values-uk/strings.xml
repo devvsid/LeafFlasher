@@ -148,7 +148,7 @@
     <string name="ui_clear">ясно</string>
     <string name="ui_quick_recovery_actions">Дії швидкого відновлення</string>
     <string name="ui_enter_sideload">Введіть Sideload</string>
-    <string name="ui_reboot_recovery">Перезавантажте Recovery</string>
+    <string name="ui_reboot_recovery">Перезавантаження в Recovery</string>
     <string name="ui_reboot_system">Перезавантажте систему</string>
     <string name="ui_cancel_sideload">Скасувати Sideload</string>
     <string name="ui_command_runner">Командний бігун</string>

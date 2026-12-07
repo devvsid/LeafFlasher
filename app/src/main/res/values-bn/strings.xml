@@ -148,7 +148,7 @@
     <string name="ui_clear">পরিষ্কার</string>
     <string name="ui_quick_recovery_actions">দ্রুত পুনরুদ্ধার কর্ম</string>
     <string name="ui_enter_sideload">সাইডলোড লিখুন</string>
-    <string name="ui_reboot_recovery">পুনরুদ্ধার রিবুট করুন</string>
+    <string name="ui_reboot_recovery">রিকভারিতে রিবুট</string>
     <string name="ui_reboot_system">রিবুট সিস্টেম</string>
     <string name="ui_cancel_sideload">সাইডলোড বাতিল করুন</string>
     <string name="ui_command_runner">কমান্ড রানার</string>

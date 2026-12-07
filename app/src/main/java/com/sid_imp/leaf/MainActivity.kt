@@ -32,6 +32,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.CheckCircle
@@ -596,14 +597,20 @@ private fun OneUiDeviceStatusBar(viewModel: MainViewModel) {
 private fun OneUiWorkspaceBannerHost(viewModel: MainViewModel) {
     val metrics = LocalLeafUiMetrics.current
     val banner by viewModel.workspaceBanner.collectAsState()
+    LaunchedEffect(banner.visible, banner.isSuccess, banner.text) {
+        if (banner.visible) {
+            kotlinx.coroutines.delay(5000L)
+            viewModel.dismissWorkspaceBanner()
+        }
+    }
     AnimatedVisibility(
         visible = banner.visible,
         enter = expandVertically(
             animationSpec = spring(dampingRatio = 0.86f, stiffness = 420f)
         ) + fadeIn(tween(180)),
         exit = shrinkVertically(
-            animationSpec = tween(160, easing = FastOutSlowInEasing)
-        ) + fadeOut(tween(120))
+            animationSpec = tween(280, easing = FastOutSlowInEasing)
+        ) + fadeOut(tween(260))
     ) {
         val accent = if (banner.isSuccess) OneUiEmerald else OneUiDangerRed
         val bg = if (banner.isSuccess) OneUiActiveSurface else OneUiDangerSurface
@@ -617,7 +624,7 @@ private fun OneUiWorkspaceBannerHost(viewModel: MainViewModel) {
                 .fillMaxWidth()
                 .padding(
                     horizontal = metrics.screenHorizontalPaddingDp.dp,
-                    vertical = 3.dp
+                    vertical = 5.dp
                 ),
             contentAlignment = Alignment.Center
         ) {
@@ -625,23 +632,23 @@ private fun OneUiWorkspaceBannerHost(viewModel: MainViewModel) {
                 modifier = Modifier
                     .widthIn(max = metrics.maxContentWidthDp.dp)
                     .fillMaxWidth()
-                    .clip(CircleShape)
+                    .clip(RoundedCornerShape(18.dp))
                     .background(bg)
-                    .padding(horizontal = 13.dp, vertical = 7.dp),
+                    .padding(horizontal = 15.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
                     imageVector = if (banner.isSuccess) Icons.Default.CheckCircle else Icons.Default.Error,
                     contentDescription = null,
                     tint = accent,
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(19.dp)
                 )
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(10.dp))
                 Text(
                     text = "$prefix • ${banner.text}",
                     fontFamily = IosRoundedFontFamily,
                     color = accent,
-                    fontSize = metrics.captionSp.sp,
+                    fontSize = metrics.bodySp.sp,
                     fontWeight = FontWeight.ExtraBold,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,

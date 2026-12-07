@@ -148,7 +148,7 @@
     <string name="ui_clear">Limpar</string>
     <string name="ui_quick_recovery_actions">Ações de recuperação rápida</string>
     <string name="ui_enter_sideload">Entrar no carregamento lateral</string>
-    <string name="ui_reboot_recovery">Reinicializar recuperação</string>
+    <string name="ui_reboot_recovery">Reiniciar para Recovery</string>
     <string name="ui_reboot_system">Reinicializar o sistema</string>
     <string name="ui_cancel_sideload">Cancelar carregamento lateral</string>
     <string name="ui_command_runner">Corredor de Comando</string>

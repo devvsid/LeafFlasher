@@ -57,6 +57,8 @@ fun ExtractedPartitionsDialog(
     plannedTasks: List<FlashTask>,
     selectedSlotLabel: String,
     formatBytes: (Long) -> String,
+    excludedStems: Set<String> = emptySet(),
+    onToggleExclude: ((String) -> Unit)? = null,
     originBounds: Rect? = null,
     onDismiss: () -> Unit
 ) {
@@ -364,9 +366,12 @@ fun ExtractedPartitionsDialog(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             items(filteredPartitions, key = { it.stem }) { item ->
+                                val isExcluded = item.stem in excludedStems
                                 OneUiExtractedPartitionTile(
                                     item = item,
-                                    formatBytes = formatBytes
+                                    formatBytes = formatBytes,
+                                    isExcludedByUser = isExcluded,
+                                    onToggleExclude = onToggleExclude?.let { cb -> { cb(item.stem) } }
                                 )
                             }
                         }
@@ -442,7 +447,9 @@ private fun oneUiCategoryColors(category: String): Pair<Color, Color> {
 @Composable
 private fun OneUiExtractedPartitionTile(
     item: ExtractedPartitionItem,
-    formatBytes: (Long) -> String
+    formatBytes: (Long) -> String,
+    isExcludedByUser: Boolean = false,
+    onToggleExclude: (() -> Unit)? = null
 ) {
     val modeColor = when {
         !item.isIncludedInFlashPlan -> OneUiTextMuted
@@ -528,27 +535,50 @@ private fun OneUiExtractedPartitionTile(
                 }
             }
 
-            val targetText = if (item.targetPartitions.isNotEmpty()) {
-                item.targetPartitions.joinToString(", ")
-            } else {
-                "Excluded"
+            val targetText = when {
+                isExcludedByUser -> "Skipped"
+                item.targetPartitions.isNotEmpty() -> item.targetPartitions.joinToString(", ")
+                else -> "Excluded"
             }
-            Box(
-                modifier = Modifier
-                    .widthIn(max = 125.dp)
-                    .clip(CircleShape)
-                    .background(if (item.isIncludedInFlashPlan) OneUiTerminalBg else OneUiAmberSurface)
-                    .padding(horizontal = 8.dp, vertical = 3.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = targetText,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (item.isIncludedInFlashPlan) OneUiMint else OneUiAmber,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Box(
+                    modifier = Modifier
+                        .widthIn(max = 120.dp)
+                        .clip(CircleShape)
+                        .background(if (!isExcludedByUser && item.isIncludedInFlashPlan) OneUiTerminalBg else OneUiAmberSurface)
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = targetText,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (!isExcludedByUser && item.isIncludedInFlashPlan) OneUiMint else OneUiAmber,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (onToggleExclude != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (isExcludedByUser) OneUiInnerTileElevated else OneUiActiveSurface)
+                            .oneUiBounceClick(pressedScale = 0.90f, onClick = onToggleExclude)
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = if (isExcludedByUser) "Skipped" else "Flash ✓",
+                            fontFamily = IosRoundedFontFamily,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = if (isExcludedByUser) OneUiTextMuted else OneUiEmerald,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
         }
 

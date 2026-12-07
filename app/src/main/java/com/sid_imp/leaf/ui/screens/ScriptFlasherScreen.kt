@@ -97,6 +97,11 @@ fun ScriptFlasherScreen(
     val deviceInfo by viewModel.deviceInfo.collectAsState()
     val fastbootMode by viewModel.fastbootMode.collectAsState()
     val partitionOverrides by viewModel.partitionOverrides.collectAsState()
+    val excludedPartitionStems by viewModel.excludedPartitionStems.collectAsState()
+    val selectedLogicalDeletes by viewModel.selectedLogicalDeletes.collectAsState()
+    val pendingUnknownOverride by viewModel.pendingUnknownOverride.collectAsState()
+    val resumeCheckpoint by viewModel.resumeCheckpoint.collectAsState()
+    val failureDiagnostic by viewModel.failureDiagnostic.collectAsState()
 
     // Origin-anchored dialog & selection menu states
     var romPickerRequest by remember { mutableStateOf<RomPickerRequest?>(null) }
@@ -161,7 +166,7 @@ fun ScriptFlasherScreen(
         else -> "Slot A"
     }
     val rebootSummary = when {
-        !rebootAfterFlash -> "Stay Here"
+        !rebootAfterFlash || postFlashRebootTarget.equals("recovery", ignoreCase = true) -> stringResource(R.string.ui_reboot_recovery)
         postFlashRebootTarget.equals("bootloader", ignoreCase = true) -> "Bootloader"
         else -> "Restart Phone"
     }
@@ -172,7 +177,9 @@ fun ScriptFlasherScreen(
     val hasLoadedRom = scriptName.isNotEmpty() || extractedPartitions.isNotEmpty()
     val isExecutionUiActive = isFlashingActive ||
         flashState == FlashExecutionState.COMPLETED ||
-        flashState == FlashExecutionState.FAILED
+        flashState == FlashExecutionState.FAILED ||
+        flashState == FlashExecutionState.CANCELLED ||
+        resumeCheckpoint != null
     val isAnySelectionMenuOpen = showSlotRebootMenu ||
         showWipeMenu ||
         customMenuRequest != null ||
@@ -392,7 +399,9 @@ fun ScriptFlasherScreen(
                             contentPadding = PaddingValues(metrics.innerCardPaddingDp.dp.coerceAtLeast(11.dp))
                         ) {
                             val stackLoadedActions = metrics.screenWidthDp < 340 && metrics.fontScale > 1.25f
+                            val activeImgCount = (extractedPartitions.size - excludedPartitionStems.size).coerceAtLeast(0)
                             val countText = when {
+                                extractedPartitions.isNotEmpty() && excludedPartitionStems.isNotEmpty() -> "$activeImgCount/${extractedPartitions.size} images • ${tasks.size} steps"
                                 extractedPartitions.isNotEmpty() -> "${extractedPartitions.size} images • ${tasks.size} steps"
                                 uniquePartitions > 0 -> "$uniquePartitions partitions • ${tasks.size} steps"
                                 else -> "${tasks.size} steps"
@@ -645,6 +654,8 @@ fun ScriptFlasherScreen(
                             RomWizardStep.CUSTOM_PARTITIONS -> {
                                 OneUiCustomPartitionsStepCard(
                                     overrideCount = partitionOverrides.size,
+                                    selectedLogicalDeletes = selectedLogicalDeletes,
+                                    deletableCandidates = viewModel.getDeletableLogicalCandidates(),
                                     yesAttachAnchor = yesAttachAnchor,
                                     onBack = { viewModel.setRomWizardStep(RomWizardStep.WIPE_DATA) },
                                     onInfoClick = { bounds ->
@@ -659,7 +670,8 @@ fun ScriptFlasherScreen(
                                             advanceOnConfirm = true
                                         )
                                     },
-                                    onSelectDefault = { viewModel.clearPartitionOverrides() }
+                                    onSelectDefault = { viewModel.clearPartitionOverrides() },
+                                    onToggleLogicalDelete = viewModel::toggleLogicalPartitionDelete
                                 )
                             }
 
@@ -685,6 +697,7 @@ fun ScriptFlasherScreen(
                                     rebootSummary = rebootSummary,
                                     wipeDataEnabled = wipeDataEnabled,
                                     customCount = partitionOverrides.size,
+                                    logicalDeleteCount = selectedLogicalDeletes.size,
                                     disableVbmeta = disableVbmetaVerity,
                                     bootRowAnchor = bootRowAnchor,
                                     wipeRowAnchor = wipeRowAnchor,
@@ -755,6 +768,26 @@ fun ScriptFlasherScreen(
             // 4. Focus Flashing View (ONLY flashing progress + logs while running; Reboot/Retry controls after finish)
             OneUiAnimatedSection(visible = isExecutionUiActive) {
                 Column(modifier = Modifier.fillMaxWidth()) {
+                    if (isFlashingActive) {
+                        val execProgress by viewModel.executionProgress.collectAsState()
+                        val curTaskIdx = (execProgress.currentStep - 1).coerceIn(0, (tasks.size - 1).coerceAtLeast(0))
+                        val curPhase = tasks.getOrNull(curTaskIdx)?.phase
+                        val phaseHintText = when {
+                            flashState == FlashExecutionState.WAITING_FOR_RECONNECT ->
+                                "Device is rebooting to FastbootD / Bootloader. Keep the USB OTG cable untouched and approve the USB prompt if shown."
+                            curPhase == com.sid_imp.leaf.script.FlashingPhase.LOGICAL_DYNAMIC ->
+                                "FastbootD Stage: Flashing dynamic partitions (system / vendor / product). Screen changes on the target phone are completely normal."
+                            else ->
+                                "Do NOT unplug the USB cable, press power buttons, or manually reboot your phone while flashing is in progress."
+                        }
+                        OneUiNoteBanner(
+                            text = phaseHintText,
+                            accent = OneUiMint,
+                            surfaceBg = OneUiActiveSurface
+                        )
+                        Spacer(modifier = Modifier.height(sectionGap))
+                    }
+
                     if (isFlashingActive && wipeDataEnabled) {
                         Row(
                             modifier = Modifier
@@ -793,6 +826,124 @@ fun ScriptFlasherScreen(
                         onCancel = { viewModel.cancelExecution() },
                         modifier = Modifier.fillMaxWidth()
                     )
+
+                    if (!isFlashingActive && (flashState == FlashExecutionState.FAILED || flashState == FlashExecutionState.CANCELLED)) {
+                        val diag = failureDiagnostic
+                        val cp = resumeCheckpoint
+                        val isDeviceReady = fastbootMode == FastbootMode.BOOTLOADER || fastbootMode == FastbootMode.FASTBOOTD
+                        Spacer(modifier = Modifier.height(sectionGap))
+                        OneUiCard(
+                            containerColor = OneUiAmberSurface,
+                            contentPadding = PaddingValues(metrics.innerCardPaddingDp.dp.coerceAtLeast(12.dp))
+                        ) {
+                            Text(
+                                text = diag?.title?.ifBlank { "Flashing Interrupted" } ?: "Flashing Interrupted",
+                                fontFamily = IosRoundedFontFamily,
+                                fontSize = metrics.cardTitleSp.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = OneUiAmber
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = diag?.explanation?.ifBlank {
+                                    "Flashing paused before completion. You can resume safely from your last active phase or start fresh."
+                                } ?: "Tap Continue Flashing below to safely resume within the same phase.",
+                                fontFamily = IosRoundedFontFamily,
+                                fontSize = metrics.captionSp.sp,
+                                color = OneUiTextPrimary
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            if (diag?.canAutoFixSpace == true) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(CircleShape)
+                                        .background(OneUiEmerald)
+                                        .oneUiBounceClick(enabled = isDeviceReady) {
+                                            viewModel.autoFreeLogicalSpaceAndContinue()
+                                        }
+                                        .padding(vertical = 10.dp, horizontal = 14.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "Fix Error: Auto-Free Logical Space & Continue",
+                                        fontFamily = IosRoundedFontFamily,
+                                        fontSize = metrics.captionSp.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = OneUiEmeraldDeep
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                            } else if (diag?.canSwitchFastbootd == true) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(CircleShape)
+                                        .background(OneUiEmerald)
+                                        .oneUiBounceClick(enabled = isDeviceReady) {
+                                            viewModel.switchToFastbootdAndContinue()
+                                        }
+                                        .padding(vertical = 10.dp, horizontal = 14.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "Fix Error: Switch to FastbootD & Continue",
+                                        fontFamily = IosRoundedFontFamily,
+                                        fontSize = metrics.captionSp.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = OneUiEmeraldDeep
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (cp != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(CircleShape)
+                                            .background(if (isDeviceReady) OneUiEmerald else OneUiInnerTile)
+                                            .oneUiBounceClick(enabled = isDeviceReady) {
+                                                viewModel.continueFlashingFromCheckpoint()
+                                            }
+                                            .padding(vertical = 10.dp, horizontal = 12.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "Continue Flashing (${cp.resumeIndex + 1}/${cp.totalSteps})",
+                                            fontFamily = IosRoundedFontFamily,
+                                            fontSize = metrics.captionSp.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = if (isDeviceReady) OneUiEmeraldDeep else OneUiTextMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(OneUiInnerTile)
+                                        .oneUiBounceClick {
+                                            viewModel.resetFlashCheckpoint()
+                                        }
+                                        .padding(vertical = 10.dp, horizontal = 14.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "Start Fresh",
+                                        fontFamily = IosRoundedFontFamily,
+                                        fontSize = metrics.captionSp.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = OneUiTextPrimary
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1018,6 +1169,8 @@ fun ScriptFlasherScreen(
             plannedTasks = tasks,
             selectedSlotLabel = slotSummary,
             formatBytes = viewModel::formatBytes,
+            excludedStems = excludedPartitionStems,
+            onToggleExclude = viewModel::togglePartitionExclusion,
             originBounds = extractedDialogOrigin,
             onDismiss = { showExtractedDialog = false }
         )
@@ -1098,6 +1251,19 @@ fun ScriptFlasherScreen(
             },
             onSelect = { disable ->
                 viewModel.setDisableVbmetaVerity(disable)
+            }
+        )
+    }
+
+    pendingUnknownOverride?.let { pending ->
+        PartitionTargetPickerDialog(
+            title = "Flash '${pending.fileName}' to which partition?",
+            currentTarget = pending.targetStem,
+            partitions = viewModel.getSuggestedPartitionTargets(),
+            originBounds = null,
+            onDismiss = { viewModel.dismissPendingUnknownOverride() },
+            onSelectPartition = { picked ->
+                viewModel.confirmPendingUnknownOverride(picked)
             }
         )
     }
@@ -1397,9 +1563,11 @@ private fun OneUiRebootOptionGrid(
     onSelect: (Boolean, String) -> Unit
 ) {
     val metrics = LocalLeafUiMetrics.current
-    val isSystem = rebootAfterFlash && !postFlashRebootTarget.equals("bootloader", ignoreCase = true)
+    val isSystem = rebootAfterFlash &&
+        !postFlashRebootTarget.equals("bootloader", ignoreCase = true) &&
+        !postFlashRebootTarget.equals("recovery", ignoreCase = true)
     val isBootloader = rebootAfterFlash && postFlashRebootTarget.equals("bootloader", ignoreCase = true)
-    val isStay = !rebootAfterFlash
+    val isRecovery = !rebootAfterFlash || postFlashRebootTarget.equals("recovery", ignoreCase = true)
 
     Row(
         modifier = Modifier
@@ -1434,14 +1602,14 @@ private fun OneUiRebootOptionGrid(
                 .fillMaxHeight()
         )
         OneUiCompactRebootCard(
-            title = stringResource(R.string.ui_stay_here),
-            subtitle = stringResource(R.string.ui_do_not_auto_restart),
-            badge = "Wait",
-            icon = Icons.Default.PauseCircleOutline,
+            title = stringResource(R.string.ui_reboot_recovery),
+            subtitle = "Boot to Recovery",
+            badge = "Recovery",
+            icon = Icons.Default.RestartAlt,
             accent = OneUiAmber,
             iconBg = OneUiAmberSurface,
-            isSelected = isStay,
-            onClick = { onSelect(false, "system") },
+            isSelected = isRecovery,
+            onClick = { onSelect(true, "recovery") },
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight()
@@ -1667,11 +1835,14 @@ private fun OneUiWipeDataStepCard(
 @Composable
 private fun OneUiCustomPartitionsStepCard(
     overrideCount: Int,
+    selectedLogicalDeletes: Set<String>,
+    deletableCandidates: List<String>,
     yesAttachAnchor: AnchorBoundsHolder,
     onBack: () -> Unit,
     onInfoClick: (Rect?) -> Unit,
     onSelectYesAttach: () -> Unit,
-    onSelectDefault: () -> Unit
+    onSelectDefault: () -> Unit,
+    onToggleLogicalDelete: (String) -> Unit
 ) {
     val metrics = LocalLeafUiMetrics.current
     OneUiCard(
@@ -1757,14 +1928,92 @@ private fun OneUiCustomPartitionsStepCard(
         Spacer(modifier = Modifier.height(if (metrics.isShortHeight) 10.dp else 12.dp))
 
         OneUiSelectionPreviewPill(
-            text = if (overrideCount > 0) {
-                "Selected right now: Yes • $overrideCount extra file(s) attached"
-            } else {
-                "Selected right now: Keep Default (Standard ROM files)"
+            text = buildString {
+                if (overrideCount > 0) {
+                    append("Selected: $overrideCount extra file(s) attached")
+                } else {
+                    append("Selected: Keep Default (Standard ROM files)")
+                }
+                if (selectedLogicalDeletes.isNotEmpty()) {
+                    append(" • Delete ${selectedLogicalDeletes.size} logical")
+                }
             },
-            accent = OneUiEmerald,
-            surfaceBg = OneUiActiveSurface
+            accent = if (selectedLogicalDeletes.isNotEmpty()) OneUiAmber else OneUiEmerald,
+            surfaceBg = if (selectedLogicalDeletes.isNotEmpty()) OneUiAmberSurface else OneUiActiveSurface
         )
+
+        Spacer(modifier = Modifier.height(if (metrics.isShortHeight) 8.dp else 10.dp))
+
+        // Port ROM cleanup: explicit user-selected logical partition deletions in FastbootD
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(metrics.innerCornerRadiusDp.dp))
+                .background(OneUiInnerTile)
+                .padding(metrics.innerCardPaddingDp.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Delete Logical Partitions (Port ROMs)",
+                    fontFamily = IosRoundedFontFamily,
+                    fontSize = metrics.captionSp.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = OneUiAmber
+                )
+                if (selectedLogicalDeletes.isNotEmpty()) {
+                    Text(
+                        text = "${selectedLogicalDeletes.size} selected",
+                        fontFamily = IosRoundedFontFamily,
+                        fontSize = metrics.microSp.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = OneUiAmber
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Optional: select only unused dynamic partitions to remove inside FastbootD to free space in super.",
+                fontFamily = IosRoundedFontFamily,
+                fontSize = metrics.microSp.sp,
+                fontWeight = FontWeight.Medium,
+                color = OneUiTextSecondary
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            androidx.compose.foundation.lazy.LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                items(deletableCandidates.size) { idx ->
+                    val part = deletableCandidates[idx]
+                    val checked = part in selectedLogicalDeletes
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (checked) OneUiAmberSurface else OneUiCardSurface)
+                            .border(
+                                width = 1.dp,
+                                color = if (checked) OneUiAmber else OneUiTextMuted.copy(alpha = 0.2f),
+                                shape = CircleShape
+                            )
+                            .oneUiBounceClick(pressedScale = 0.94f) { onToggleLogicalDelete(part) }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = if (checked) "✕ $part" else part,
+                            fontFamily = IosRoundedFontFamily,
+                            fontSize = metrics.microSp.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (checked) OneUiAmber else OneUiTextSecondary,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1885,6 +2134,7 @@ private fun OneUiFlashSummaryCard(
     rebootSummary: String,
     wipeDataEnabled: Boolean,
     customCount: Int,
+    logicalDeleteCount: Int,
     disableVbmeta: Boolean,
     bootRowAnchor: AnchorBoundsHolder,
     wipeRowAnchor: AnchorBoundsHolder,
@@ -1983,10 +2233,13 @@ private fun OneUiFlashSummaryCard(
         ) {
             OneUiSummaryGridTile(
                 title = stringResource(R.string.ui_extra_files),
-                valueLabel = if (customCount > 0) "$customCount Attached" else "Keep Default",
+                valueLabel = buildString {
+                    append(if (customCount > 0) "$customCount Attached" else "Keep Default")
+                    if (logicalDeleteCount > 0) append(" • Del $logicalDeleteCount")
+                },
                 icon = Icons.AutoMirrored.Filled.NoteAdd,
-                accent = if (customCount > 0) OneUiEmerald else OneUiMint,
-                badgeBg = if (customCount > 0) OneUiActiveSurface else OneUiCardSurface,
+                accent = if (customCount > 0 || logicalDeleteCount > 0) OneUiEmerald else OneUiMint,
+                badgeBg = if (customCount > 0 || logicalDeleteCount > 0) OneUiActiveSurface else OneUiCardSurface,
                 cardBg = OneUiInnerTile,
                 modifier = Modifier
                     .weight(1f)
@@ -2031,7 +2284,7 @@ private fun AnchoredSlotRebootMenu(
         else -> "Slot A"
     }
     val rebootSummary = when {
-        !rebootAfterFlash -> "Stay Here"
+        !rebootAfterFlash || postFlashRebootTarget.equals("recovery", ignoreCase = true) -> stringResource(R.string.ui_reboot_recovery)
         postFlashRebootTarget.equals("bootloader", ignoreCase = true) -> "Bootloader"
         else -> "Restart Phone"
     }

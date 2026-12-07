@@ -148,7 +148,7 @@
     <string name="ui_clear">Klar</string>
     <string name="ui_quick_recovery_actions">Schnelle Wiederherstellungsaktionen</string>
     <string name="ui_enter_sideload">Geben Sie Sideload ein</string>
-    <string name="ui_reboot_recovery">Starten Sie die Wiederherstellung neu</string>
+    <string name="ui_reboot_recovery">In Recovery neu starten</string>
     <string name="ui_reboot_system">System neu starten</string>
     <string name="ui_cancel_sideload">Seitenladen abbrechen</string>
     <string name="ui_command_runner">Befehlsläufer</string>

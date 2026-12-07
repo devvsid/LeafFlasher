@@ -148,7 +148,7 @@
     <string name="ui_clear">Maaliwalas</string>
     <string name="ui_quick_recovery_actions">Mabilis na Pagkilos sa Pagbawi</string>
     <string name="ui_enter_sideload">Ipasok ang Sideload</string>
-    <string name="ui_reboot_recovery">I-reboot ang Pagbawi</string>
+    <string name="ui_reboot_recovery">I-reboot sa Recovery</string>
     <string name="ui_reboot_system">I-reboot ang System</string>
     <string name="ui_cancel_sideload">Kanselahin ang Sideload</string>
     <string name="ui_command_runner">Command Runner</string>

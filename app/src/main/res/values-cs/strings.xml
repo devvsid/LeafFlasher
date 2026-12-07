@@ -148,7 +148,7 @@
     <string name="ui_clear">Jasný</string>
     <string name="ui_quick_recovery_actions">Akce rychlého obnovení</string>
     <string name="ui_enter_sideload">Zadejte Sideload</string>
-    <string name="ui_reboot_recovery">Reboot Recovery</string>
+    <string name="ui_reboot_recovery">Restartovat do Recovery</string>
     <string name="ui_reboot_system">Restartujte systém</string>
     <string name="ui_cancel_sideload">Zrušit Sideload</string>
     <string name="ui_command_runner">Command Runner</string>

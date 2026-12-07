@@ -148,7 +148,7 @@
     <string name="ui_clear">지우기</string>
     <string name="ui_quick_recovery_actions">빠른 복구 조치</string>
     <string name="ui_enter_sideload">사이드로드 입력</string>
-    <string name="ui_reboot_recovery">재부팅 복구</string>
+    <string name="ui_reboot_recovery">리커버리로 재부팅</string>
     <string name="ui_reboot_system">시스템 재부팅</string>
     <string name="ui_cancel_sideload">사이드로드 취소</string>
     <string name="ui_command_runner">커맨드 러너</string>

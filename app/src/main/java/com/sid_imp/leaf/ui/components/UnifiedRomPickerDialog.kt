@@ -163,7 +163,13 @@ fun UnifiedRomPickerDialog(
                         {
                             when {
                                 it.isDirectory -> 0
-                                it.name.endsWith(".zip", ignoreCase = true) -> 1
+                                it.name.lowercase(Locale.US).let { n ->
+                                    n.endsWith(".zip") || n.endsWith(".7z") || n.endsWith(".tar") ||
+                                    n.endsWith(".tgz") || n.endsWith(".txz") || n.endsWith(".tbz2") ||
+                                    n.endsWith(".tzst") || n.endsWith(".tar.gz") || n.endsWith(".tar.xz") ||
+                                    n.endsWith(".tar.bz2") || n.endsWith(".tar.zst") || n.endsWith(".gz") ||
+                                    n.endsWith(".xz") || n.endsWith(".bz2") || n.endsWith(".zst")
+                                } -> 1
                                 it.name.endsWith(".img", ignoreCase = true) ||
                                     it.name.endsWith(".bin", ignoreCase = true) ||
                                     it.name.endsWith(".raw", ignoreCase = true) ||
@@ -181,8 +187,18 @@ fun UnifiedRomPickerDialog(
                     val isDir = f.isDirectory
                     val name = f.name
                     val low = name.lowercase(Locale.US)
+                    val isArchive = !isDir && (
+                        low.endsWith(".zip") || low.endsWith(".7z") ||
+                        low.endsWith(".tar") || low.endsWith(".tgz") ||
+                        low.endsWith(".txz") || low.endsWith(".tbz2") ||
+                        low.endsWith(".tzst") || low.endsWith(".tar.gz") ||
+                        low.endsWith(".tar.xz") || low.endsWith(".tar.bz2") ||
+                        low.endsWith(".tar.zst") || low.endsWith(".gz") ||
+                        low.endsWith(".xz") || low.endsWith(".bz2") ||
+                        low.endsWith(".zst")
+                    )
                     val isPayload = !isDir && (low == "payload.bin" || (low.endsWith(".bin") && !low.endsWith(".sh")))
-                    val isZip = !isDir && (low.endsWith(".zip") || isPayload)
+                    val isZip = isArchive || isPayload
                     if (zipOnlyMode && !isDir && !isZip) {
                         return@mapNotNull null
                     }
