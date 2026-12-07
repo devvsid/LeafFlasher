@@ -149,9 +149,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingUnknownOverride = MutableStateFlow<PartitionFileOverride?>(null)
     val pendingUnknownOverride: StateFlow<PartitionFileOverride?> = _pendingUnknownOverride.asStateFlow()
 
-    private val _resumeCheckpoint = MutableStateFlow<FlashResumeCheckpoint?>(null)
-    val resumeCheckpoint: StateFlow<FlashResumeCheckpoint?> = _resumeCheckpoint.asStateFlow()
-
     val failureDiagnostic: StateFlow<FlashFailureDiagnostic?> = flashExecutor.lastFailureDiagnostic
 
     private val _partitionOverrides = MutableStateFlow<List<PartitionFileOverride>>(emptyList())
@@ -423,7 +420,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _excludedPartitionStems.value = emptySet()
         _selectedLogicalDeletes.value = emptySet()
         _pendingUnknownOverride.value = null
-        _resumeCheckpoint.value = null
     }
 
     fun setPostFlashRebootOption(enabled: Boolean, target: String = _postFlashRebootTarget.value) {
@@ -1474,60 +1470,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return dev
     }
 
-    fun startFlashingScript(startIndex: Int = 0) {
+    fun startFlashingScript() {
         requireFastbootDevice("Flash") ?: run {
             showWorkspaceBanner(false, "Bootloader or Fastbootd not detected")
             return
         }
         dismissWorkspaceBanner()
-        if (startIndex == 0) {
-            _resumeCheckpoint.value = null
-        }
         _isLogExpanded.value = true
         val wipeLabel = if (_wipeDataEnabled.value) "Clean Flash (Wipe Data)" else "Dirty Flash (Keep Data)"
         val avbLabel = if (_disableVbmetaVerity.value) "Disabled (Port ROM)" else "Default (Verified)"
         flashExecutor.addLog("Plan: $wipeLabel • Slot ${_selectedRomSlot.value.uppercase()} • dm-verity: $avbLabel")
         val tasks = _parsedTasks.value
-        flashExecutor.executeTasks(tasks, viewModelScope, startIndex = startIndex) { success ->
+        flashExecutor.executeTasks(tasks, viewModelScope) { success ->
             if (success) {
-                _resumeCheckpoint.value = null
                 RomZipExtractor.cleanupExtractedDirectory(context)
                 File(context.cacheDir, "custom_overrides_backup").deleteRecursively()
                 showWorkspaceBanner(true, "ROM Flashing completed (${_selectedRomSlot.value.uppercase()})")
             } else {
-                val diag = flashExecutor.lastFailureDiagnostic.value
-                if (diag != null && tasks.isNotEmpty()) {
-                    _resumeCheckpoint.value = FlashResumeCheckpoint(
-                        resumeIndex = diag.resumeIndex.coerceIn(0, tasks.lastIndex),
-                        totalSteps = tasks.size,
-                        stoppedStepNumber = (flashExecutor.progressFlow.value.currentStep).coerceAtLeast(1),
-                        stoppedPhase = diag.stoppedPhase,
-                        reason = diag.title.ifBlank { "Interrupted" }
-                    )
-                }
                 val errTxt = flashExecutor.progressFlow.value.statusMessage.ifBlank { "ROM Flashing failed" }
                 showWorkspaceBanner(false, errTxt)
             }
         }
     }
 
-    fun continueFlashingFromCheckpoint() {
-        val cp = _resumeCheckpoint.value ?: return
-        val tasks = _parsedTasks.value
-        if (tasks.isEmpty()) return
-        val safeIdx = cp.resumeIndex.coerceIn(0, tasks.lastIndex)
-        val phaseLabel = if (cp.stoppedPhase == FlashingPhase.LOGICAL_DYNAMIC) "FastbootD Logical" else "Bootloader Firmware"
-        flashExecutor.addLog("▶ Continuing from Step ${safeIdx + 1}/${tasks.size} ($phaseLabel fail-safe)...")
-        startFlashingScript(startIndex = safeIdx)
-    }
-
-    fun resetFlashCheckpoint() {
-        _resumeCheckpoint.value = null
+    fun dismissFailureDiagnostic() {
         flashExecutor.resetProgress()
-        flashExecutor.addLog("Checkpoint cleared • Ready for fresh flash")
+        flashExecutor.addLog("Ready to configure or start fresh flash")
     }
 
-    fun autoFreeLogicalSpaceAndContinue() {
+    fun autoFreeLogicalSpace() {
         val presentLogicalStems = basePartitionImages
             .filter { it.stem !in _excludedPartitionStems.value }
             .map { it.stem }
@@ -1566,19 +1537,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 dev.sendCommand("delete-logical-partition:${unused}_$oppSlot")
                 dev.sendCommand("delete-logical-partition:$unused")
             }
-            flashExecutor.addLog("✓ Dynamic space freed • Resuming ROM flash...")
+            flashExecutor.addLog("✓ Dynamic space freed • Tap Start Flashing to retry cleanly")
             withContext(Dispatchers.Main) {
-                continueFlashingFromCheckpoint()
+                flashExecutor.resetProgress()
+                showWorkspaceBanner(true, "Dynamic logical space freed — ready to flash")
             }
         }
     }
 
-    fun switchToFastbootdAndContinue() {
+    fun switchToFastbootd() {
         requireFastbootDevice("FastbootD Switch") ?: return
         viewModelScope.launch(Dispatchers.IO) {
             val dev = usbManager.deviceFlow.value ?: return@launch
             if (usbManager.modeFlow.value != FastbootMode.FASTBOOTD) {
-                flashExecutor.addLog("Switching device to FastbootD before resuming...")
+                flashExecutor.addLog("Switching device to FastbootD...")
                 dev.reboot("fastboot")
                 val reconnected = usbManager.waitForReconnection(expectedMode = FastbootMode.FASTBOOTD, timeoutMs = 45000L)
                 if (reconnected == null) {
@@ -1587,7 +1559,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             withContext(Dispatchers.Main) {
-                continueFlashingFromCheckpoint()
+                flashExecutor.resetProgress()
+                showWorkspaceBanner(true, "Device in FastbootD — ready to flash")
             }
         }
     }
@@ -2843,11 +2816,3 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 }
-
-data class FlashResumeCheckpoint(
-    val resumeIndex: Int,
-    val totalSteps: Int,
-    val stoppedStepNumber: Int,
-    val stoppedPhase: FlashingPhase,
-    val reason: String = ""
-)

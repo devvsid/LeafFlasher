@@ -100,7 +100,6 @@ fun ScriptFlasherScreen(
     val excludedPartitionStems by viewModel.excludedPartitionStems.collectAsState()
     val selectedLogicalDeletes by viewModel.selectedLogicalDeletes.collectAsState()
     val pendingUnknownOverride by viewModel.pendingUnknownOverride.collectAsState()
-    val resumeCheckpoint by viewModel.resumeCheckpoint.collectAsState()
     val failureDiagnostic by viewModel.failureDiagnostic.collectAsState()
 
     // Origin-anchored dialog & selection menu states
@@ -178,8 +177,7 @@ fun ScriptFlasherScreen(
     val isExecutionUiActive = isFlashingActive ||
         flashState == FlashExecutionState.COMPLETED ||
         flashState == FlashExecutionState.FAILED ||
-        flashState == FlashExecutionState.CANCELLED ||
-        resumeCheckpoint != null
+        flashState == FlashExecutionState.CANCELLED
     val isAnySelectionMenuOpen = showSlotRebootMenu ||
         showWipeMenu ||
         customMenuRequest != null ||
@@ -827,9 +825,8 @@ fun ScriptFlasherScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    if (!isFlashingActive && (flashState == FlashExecutionState.FAILED || flashState == FlashExecutionState.CANCELLED)) {
+                    if (!isFlashingActive && flashState == FlashExecutionState.FAILED) {
                         val diag = failureDiagnostic
-                        val cp = resumeCheckpoint
                         val isDeviceReady = fastbootMode == FastbootMode.BOOTLOADER || fastbootMode == FastbootMode.FASTBOOTD
                         Spacer(modifier = Modifier.height(sectionGap))
                         OneUiCard(
@@ -837,7 +834,7 @@ fun ScriptFlasherScreen(
                             contentPadding = PaddingValues(metrics.innerCardPaddingDp.dp.coerceAtLeast(12.dp))
                         ) {
                             Text(
-                                text = diag?.title?.ifBlank { "Flashing Interrupted" } ?: "Flashing Interrupted",
+                                text = diag?.title?.ifBlank { "Flashing Failed" } ?: "Flashing Failed",
                                 fontFamily = IosRoundedFontFamily,
                                 fontSize = metrics.cardTitleSp.sp,
                                 fontWeight = FontWeight.ExtraBold,
@@ -846,8 +843,8 @@ fun ScriptFlasherScreen(
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
                                 text = diag?.explanation?.ifBlank {
-                                    "Flashing paused before completion. You can resume safely from your last active phase or start fresh."
-                                } ?: "Tap Continue Flashing below to safely resume within the same phase.",
+                                    "Check device connection and partition layout, then retry flashing cleanly."
+                                } ?: "Check device connection and retry flashing.",
                                 fontFamily = IosRoundedFontFamily,
                                 fontSize = metrics.captionSp.sp,
                                 color = OneUiTextPrimary
@@ -860,13 +857,13 @@ fun ScriptFlasherScreen(
                                         .clip(CircleShape)
                                         .background(OneUiEmerald)
                                         .oneUiBounceClick(enabled = isDeviceReady) {
-                                            viewModel.autoFreeLogicalSpaceAndContinue()
+                                            viewModel.autoFreeLogicalSpace()
                                         }
                                         .padding(vertical = 10.dp, horizontal = 14.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
-                                        text = "Fix Error: Auto-Free Logical Space & Continue",
+                                        text = "Fix Error: Auto-Free Logical Space",
                                         fontFamily = IosRoundedFontFamily,
                                         fontSize = metrics.captionSp.sp,
                                         fontWeight = FontWeight.ExtraBold,
@@ -881,13 +878,13 @@ fun ScriptFlasherScreen(
                                         .clip(CircleShape)
                                         .background(OneUiEmerald)
                                         .oneUiBounceClick(enabled = isDeviceReady) {
-                                            viewModel.switchToFastbootdAndContinue()
+                                            viewModel.switchToFastbootd()
                                         }
                                         .padding(vertical = 10.dp, horizontal = 14.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
-                                        text = "Fix Error: Switch to FastbootD & Continue",
+                                        text = "Fix Error: Switch to FastbootD",
                                         fontFamily = IosRoundedFontFamily,
                                         fontSize = metrics.captionSp.sp,
                                         fontWeight = FontWeight.ExtraBold,
@@ -896,51 +893,24 @@ fun ScriptFlasherScreen(
                                 }
                                 Spacer(modifier = Modifier.height(8.dp))
                             }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                if (cp != null) {
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(CircleShape)
-                                            .background(if (isDeviceReady) OneUiEmerald else OneUiInnerTile)
-                                            .oneUiBounceClick(enabled = isDeviceReady) {
-                                                viewModel.continueFlashingFromCheckpoint()
-                                            }
-                                            .padding(vertical = 10.dp, horizontal = 12.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "Continue Flashing (${cp.resumeIndex + 1}/${cp.totalSteps})",
-                                            fontFamily = IosRoundedFontFamily,
-                                            fontSize = metrics.captionSp.sp,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            color = if (isDeviceReady) OneUiEmeraldDeep else OneUiTextMuted,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(CircleShape)
+                                    .background(OneUiInnerTile)
+                                    .oneUiBounceClick {
+                                        viewModel.dismissFailureDiagnostic()
                                     }
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(OneUiInnerTile)
-                                        .oneUiBounceClick {
-                                            viewModel.resetFlashCheckpoint()
-                                        }
-                                        .padding(vertical = 10.dp, horizontal = 14.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = "Start Fresh",
-                                        fontFamily = IosRoundedFontFamily,
-                                        fontSize = metrics.captionSp.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = OneUiTextPrimary
-                                    )
-                                }
+                                    .padding(vertical = 10.dp, horizontal = 14.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Back to Setup",
+                                    fontFamily = IosRoundedFontFamily,
+                                    fontSize = metrics.captionSp.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = OneUiTextPrimary
+                                )
                             }
                         }
                     }
