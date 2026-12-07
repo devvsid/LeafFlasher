@@ -116,8 +116,8 @@ fun Modifier.oneUiBounceClick(
     val scale by animateFloatAsState(
         targetValue = if (pressed && enabled) pressedScale else 1f,
         animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessMedium
+            dampingRatio = 0.6f,
+            stiffness = 700f
         ),
         label = "oneUiBounceScale"
     )
@@ -342,8 +342,8 @@ private fun OneUiOverlayLayer(entry: OneUiOverlayEntry) {
                 progress.animateTo(
                     targetValue = 0f,
                     animationSpec = tween(
-                        durationMillis = 175,
-                        easing = CubicBezierEasing(0.32f, 0f, 0.2f, 1f)
+                        durationMillis = 190,
+                        easing = CubicBezierEasing(0.4f, 0f, 0.1f, 1f)
                     )
                 )
                 entry.onDismissRequestState.value()
@@ -369,8 +369,8 @@ private fun OneUiOverlayLayer(entry: OneUiOverlayEntry) {
             progress.animateTo(
                 targetValue = 1f,
                 animationSpec = spring(
-                    dampingRatio = 0.84f,
-                    stiffness = 460f
+                    dampingRatio = 0.80f,
+                    stiffness = 440f
                 )
             )
         }
@@ -523,7 +523,7 @@ fun AnchoredDialog(
             scope.launch {
                 progress.animateTo(
                     targetValue = 0f,
-                    animationSpec = tween(durationMillis = 165, easing = FastOutSlowInEasing)
+                    animationSpec = tween(durationMillis = 185, easing = CubicBezierEasing(0.4f, 0f, 0.1f, 1f))
                 )
                 currentOnDismiss.value()
                 afterDismiss()
@@ -541,8 +541,8 @@ fun AnchoredDialog(
             progress.animateTo(
                 targetValue = 1f,
                 animationSpec = spring(
-                    dampingRatio = 0.88f,
-                    stiffness = 510f
+                    dampingRatio = 0.80f,
+                    stiffness = 460f
                 )
             )
         }
