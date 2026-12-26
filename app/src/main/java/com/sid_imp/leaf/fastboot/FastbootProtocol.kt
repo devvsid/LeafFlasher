@@ -5,6 +5,7 @@ import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import com.sid_imp.leaf.util.LeafLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -765,13 +766,45 @@ class FastbootUsbDevice(
         if (resp.isSuccess) resp.payload else null
     }
 
-    override suspend fun fetchDeviceInfo(): DeviceInfo = withContext(Dispatchers.IO) {
+    override suspend fun fetchDeviceInfo(): DeviceInfo =
+        fetchDeviceInfo(FastbootConstants.FAST_QUERY_TIMEOUT_MS)
+
+    /**
+     * Queries device variables with an explicit per-query timeout. During USB detection
+     * [failFast] is enabled: the handshake fails as soon as the transport stops replying, so a
+     * half-enumerated / stale endpoint can be closed and reopened quickly instead of burning
+     * through every getvar for tens of seconds.
+     */
+    suspend fun fetchDeviceInfo(
+        queryTimeoutMs: Int,
+        failFast: Boolean = false
+    ): DeviceInfo = withContext(Dispatchers.IO) {
+        val timeout = queryTimeoutMs.coerceAtLeast(250)
         var protocolReplied = false
+        var transportFailed = false
+
+        fun unverifiedInfo(): DeviceInfo {
+            val unverified = DeviceInfo(
+                productName = "Unknown",
+                serialNumber = serialNumber,
+                isVerifiedFastboot = false
+            )
+            cachedDeviceInfo = unverified
+            return unverified
+        }
 
         suspend fun queryVar(name: String): String? {
+            if (transportFailed) return null
             val resp = try {
-                sendCommand("${FastbootConstants.CMD_GETVAR}$name", FastbootConstants.FAST_QUERY_TIMEOUT_MS)
+                sendCommand("${FastbootConstants.CMD_GETVAR}$name", timeout)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Exception) {
+                if (failFast) transportFailed = true
+                return null
+            }
+            if (resp.type == ResponseType.TIMEOUT || resp.type == ResponseType.ERROR) {
+                if (failFast) transportFailed = true
                 return null
             }
             if (resp.type == ResponseType.OKAY || resp.type == ResponseType.FAIL) {
@@ -780,23 +813,29 @@ class FastbootUsbDevice(
             return if (resp.isSuccess) resp.payload else null
         }
 
+        // "product" is the most universally supported Fastboot getvar. Querying it first
+        // gives an immediate liveness signal before reading the remaining optional vars.
+        val firstProduct = queryVar("product")
+        if (failFast && (!protocolReplied || transportFailed)) {
+            return@withContext unverifiedInfo()
+        }
+        val product = firstProduct?.takeIf { it.isNotBlank() } ?: queryVar("variant")
+        if (failFast && transportFailed) return@withContext unverifiedInfo()
         val isUserspaceStr = queryVar("is-userspace")
-        val product = queryVar("product") ?: queryVar("variant")
+        if (failFast && transportFailed) return@withContext unverifiedInfo()
         val version = queryVar("version-bootloader") ?: queryVar("version")
+        if (failFast && transportFailed) return@withContext unverifiedInfo()
+        val currentSlot = queryVar("current-slot") ?: "none"
+        if (failFast && transportFailed) return@withContext unverifiedInfo()
+        val slotCountStr = queryVar("slot-count")
+        if (failFast && transportFailed) return@withContext unverifiedInfo()
+        val maxDownloadSizeStr = queryVar("max-download-size")
+        if (failFast && transportFailed) return@withContext unverifiedInfo()
+
         // If basic vars didn't even get an OKAY/FAIL Fastboot reply, this is NOT Bootloader/Fastbootd!
         if (!protocolReplied) {
-            val unverified = DeviceInfo(
-                productName = "Unknown",
-                serialNumber = serialNumber,
-                isVerifiedFastboot = false
-            )
-            cachedDeviceInfo = unverified
-            return@withContext unverified
+            return@withContext unverifiedInfo()
         }
-
-        val currentSlot = queryVar("current-slot") ?: "none"
-        val slotCountStr = queryVar("slot-count")
-        val maxDownloadSizeStr = queryVar("max-download-size")
 
         val info = DeviceInfo(
             productName = product?.takeIf { it.isNotBlank() } ?: "Fastboot Device",

@@ -5,6 +5,8 @@ import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -717,6 +719,7 @@ class AdbUsbDevice(
         onWaitingForUserAuth: (Boolean) -> Unit = {}
     ): AdbBannerInfo? = withContext(Dispatchers.IO) {
         ioMutex.withLock {
+            currentCoroutineContext().ensureActive()
             if (closed || !isDevicePresent()) return@withLock null
             lastAuthRequestedByTarget = false
 
@@ -743,6 +746,7 @@ class AdbUsbDevice(
             if (!sendPacket(primaryCnxn, 2000)) {
                 if (!isDevicePresent() || closed) return@withLock null
                 Thread.sleep(200)
+                currentCoroutineContext().ensureActive()
                 if (!sendPacket(primaryCnxn, 2000)) return@withLock null
             }
 
@@ -754,6 +758,7 @@ class AdbUsbDevice(
             var consecIoErrors = 0
 
             while (System.currentTimeMillis() < deadline && !closed && isDevicePresent()) {
+                currentCoroutineContext().ensureActive()
                 if (authStage == 0 && cnxnRetryStage < 2 && System.currentTimeMillis() >= nextCnxnRetryAt) {
                     val pktToSend = if (cnxnRetryStage == 0) primaryCnxn else compactCnxn
                     cnxnRetryStage++

@@ -25,6 +25,7 @@ object FastbootConstants {
 
     const val DEFAULT_TIMEOUT_MS = 30000
     const val FAST_QUERY_TIMEOUT_MS = 3000
+    const val HANDSHAKE_QUERY_TIMEOUT_MS = 2000
     const val BULK_WRITE_TIMEOUT_MS = 20000
     const val DOWNLOAD_TIMEOUT_MS = 45000
     const val FLASH_TIMEOUT_MS = 240000
