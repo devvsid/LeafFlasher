@@ -453,83 +453,7 @@ fun DeviceControlScreen(
 
             Spacer(modifier = Modifier.height(sectionGap))
 
-            // 2. Reboot Controls 2x2 Grid (Reboot System, Bootloader, Fastbootd, Recovery)
-            OneUiCard(
-                contentPadding = PaddingValues(metrics.cardPaddingDp.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.Refresh,
-                        contentDescription = null,
-                        tint = OneUiEmerald,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = stringResource(R.string.ui_reboot_controls),
-                        fontFamily = IosRoundedFontFamily,
-                        color = OneUiTextPrimary,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontSize = metrics.cardTitleSp.sp
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(if (metrics.isShortHeight) 10.dp else 12.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(IntrinsicSize.Max),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OneUiRebootTile(
-                        title = stringResource(R.string.ui_reboot_system),
-                        icon = Icons.Default.PowerSettingsNew,
-                        onClick = { viewModel.rebootDevice("") },
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                    )
-                    OneUiRebootTile(
-                        title = stringResource(R.string.ui_bootloader),
-                        icon = Icons.Default.StayCurrentPortrait,
-                        onClick = { viewModel.rebootDevice("bootloader") },
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(IntrinsicSize.Max),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OneUiRebootTile(
-                        title = stringResource(R.string.ui_fastbootd),
-                        icon = Icons.Default.Bolt,
-                        onClick = { viewModel.rebootDevice("fastboot") },
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                    )
-                    OneUiRebootTile(
-                        title = stringResource(R.string.ui_recovery),
-                        icon = Icons.Default.RestartAlt,
-                        onClick = { viewModel.rebootDevice("recovery") },
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(sectionGap))
-
-            // 3. Set Active Slot OneUI Card
+            // 2. Set Active Slot OneUI Card
             OneUiCard(
                 contentPadding = PaddingValues(metrics.cardPaddingDp.dp)
             ) {
@@ -894,7 +818,7 @@ fun DeviceControlScreen(
                 consoleHeight = metrics.consoleDefaultHeightDp.dp
             )
 
-            Spacer(modifier = Modifier.height(if (metrics.isShortHeight) 14.dp else 20.dp))
+            Spacer(modifier = Modifier.height(if (metrics.isShortHeight) 68.dp else 78.dp))
         }
     }
 
@@ -923,48 +847,6 @@ fun DeviceControlScreen(
                 showAttachPicker = false
                 attachDocumentLauncher.launch(arrayOf("*/*"))
             }
-        )
-    }
-}
-
-@Composable
-private fun OneUiRebootTile(
-    title: String,
-    icon: ImageVector,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val metrics = LocalLeafUiMetrics.current
-    Row(
-        modifier = modifier
-            .defaultMinSize(minHeight = metrics.actionPillMinHeightDp.dp)
-            .clip(RoundedCornerShape(metrics.innerCornerRadiusDp.dp))
-            .background(OneUiInnerTile)
-            .oneUiBounceClick(pressedScale = 0.96f, onClick = onClick)
-            .padding(
-                horizontal = if (metrics.isCompactWidth) 8.dp else 12.dp,
-                vertical = 10.dp
-            ),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = title,
-            tint = OneUiEmerald,
-            modifier = Modifier.size(17.dp)
-        )
-        Spacer(modifier = Modifier.width(6.dp))
-        Text(
-            text = title,
-            fontFamily = IosRoundedFontFamily,
-            fontSize = metrics.subtitleSp.sp,
-            lineHeight = (metrics.subtitleSp + 3f).sp,
-            fontWeight = FontWeight.Bold,
-            color = OneUiTextPrimary,
-            maxLines = 2,
-            textAlign = TextAlign.Center,
-            overflow = TextOverflow.Ellipsis
         )
     }
 }

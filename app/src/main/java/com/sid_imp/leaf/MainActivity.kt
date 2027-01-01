@@ -71,6 +71,7 @@ import com.sid_imp.leaf.ui.components.OneUiGradientBackground
 import com.sid_imp.leaf.ui.components.OneUiOnboardingTutorDialog
 import com.sid_imp.leaf.ui.components.OneUiOverlayHost
 import com.sid_imp.leaf.ui.components.OneUiUpdateReminderDialog
+import com.sid_imp.leaf.ui.components.RebootControlFab
 import com.sid_imp.leaf.ui.components.oneUiBounceClick
 import com.sid_imp.leaf.ui.components.rememberAnchorBounds
 import com.sid_imp.leaf.ui.components.trackAnchorBounds
@@ -205,6 +206,7 @@ fun MainAppScreen(viewModel: MainViewModel) {
     val focusMode = isFlashingActive || isZipExtracting || isSingleFlashing || isSelectiveExtracting || isSideloading || isTransferring
     val helpTutorAnchor = rememberAnchorBounds()
     var tutorOriginBounds by remember { mutableStateOf<Rect?>(null) }
+    var showRebootFabMenu by remember { mutableStateOf(false) }
     var refreshSpinStep by remember { mutableIntStateOf(0) }
     val refreshRotation by animateFloatAsState(
         targetValue = refreshSpinStep * 360f,
@@ -212,8 +214,15 @@ fun MainAppScreen(viewModel: MainViewModel) {
         label = "headerRefreshSpin"
     )
 
+    LaunchedEffect(focusMode) {
+        if (focusMode) {
+            showRebootFabMenu = false
+        }
+    }
+
     val topContentMaxWidth = (if (focusMode) metrics.maxFocusContentWidthDp else metrics.maxContentWidthDp).dp
 
+    Box(modifier = Modifier.fillMaxSize()) {
     Scaffold(
         topBar = {
             Box(
@@ -575,6 +584,20 @@ fun MainAppScreen(viewModel: MainViewModel) {
                 }
             }
         }
+    }
+
+    if (!focusMode) {
+        val dockVerticalPadding = if (metrics.isShortHeight) 6.dp else 10.dp
+        val fabBottomClearance = metrics.dockHeightDp.dp + (dockVerticalPadding * 2) + 10.dp
+        RebootControlFab(
+            expanded = showRebootFabMenu,
+            mode = fastbootMode,
+            bottomClearance = fabBottomClearance,
+            onToggle = { showRebootFabMenu = !showRebootFabMenu },
+            onDismiss = { showRebootFabMenu = false },
+            onReboot = { target -> viewModel.rebootDevice(target) }
+        )
+    }
     }
 
     if (showTutor && !focusMode) {
