@@ -5,11 +5,13 @@ import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
 import java.io.InputStream
@@ -45,6 +47,59 @@ object AdbConstants {
     const val MAX_PAYLOAD = 256 * 1024
     const val LEGACY_MAX_PAYLOAD = 4096
     const val SIDELOAD_BLOCK_SIZE = 65536
+}
+
+object AdbShellV2 {
+    const val ID_STDIN: Byte = 0
+    const val ID_STDOUT: Byte = 1
+    const val ID_STDERR: Byte = 2
+    const val ID_EXIT: Byte = 3
+    const val ID_CLOSE_STDIN: Byte = 4
+    const val ID_WINDOW_SIZE_CHANGE: Byte = 5
+
+    fun encodeFrame(id: Byte, payload: ByteArray): ByteArray {
+        val buf = ByteBuffer.allocate(5 + payload.size).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(id)
+        buf.putInt(payload.size)
+        if (payload.isNotEmpty()) buf.put(payload)
+        return buf.array()
+    }
+}
+
+class AdbShellSession internal constructor(
+    val isV2: Boolean,
+    private val outbound: Channel<ByteArray>,
+    @Volatile private var activeFlag: Boolean = true
+) : Closeable {
+    val isActive: Boolean get() = activeFlag
+
+    fun write(bytes: ByteArray): Boolean {
+        if (!activeFlag || bytes.isEmpty()) return false
+        val frame = if (isV2) AdbShellV2.encodeFrame(AdbShellV2.ID_STDIN, bytes) else bytes
+        return outbound.trySend(frame).isSuccess
+    }
+
+    fun writeText(text: String): Boolean = write(text.toByteArray(Charsets.UTF_8))
+
+    fun resize(cols: Int, rows: Int): Boolean {
+        if (!activeFlag || !isV2) return false
+        val c = cols.coerceIn(10, 400)
+        val r = rows.coerceIn(4, 200)
+        val spec = "${r}x${c},0x0\u0000".toByteArray(Charsets.UTF_8)
+        return outbound.trySend(AdbShellV2.encodeFrame(AdbShellV2.ID_WINDOW_SIZE_CHANGE, spec)).isSuccess
+    }
+
+    internal fun markClosed() {
+        activeFlag = false
+        outbound.close()
+    }
+
+    override fun close() {
+        if (activeFlag) {
+            activeFlag = false
+            outbound.close()
+        }
+    }
 }
 
 object AdbSyncConstants {
@@ -1976,6 +2031,236 @@ class AdbUsbDevice(
             } finally {
                 runCatching { output.close() }
                 closeSyncStream(localId, remoteId)
+            }
+        }
+    }
+
+    /**
+     * Runs a persistent bidirectional interactive shell session on the connected ADB device.
+     * Prefers `shell,v2,TERM=xterm-256color,pty:` (Android 7+) with automatic fallback to legacy `shell:`.
+     */
+    suspend fun runInteractiveShell(
+        initialCols: Int = 80,
+        initialRows: Int = 24,
+        onSessionReady: (AdbShellSession) -> Unit,
+        onOutput: (ByteArray) -> Unit,
+        onExit: (exitCode: Int?, message: String?) -> Unit
+    ) = withContext(Dispatchers.IO) {
+        if (detectedMode == FastbootMode.ADB_SIDELOAD) {
+            onExit(null, "Device is in ADB Sideload mode")
+            return@withContext
+        }
+        if (!isAuthorized) {
+            connectHandshake() ?: run {
+                onExit(null, "ADB unauthorized — check target phone prompt")
+                return@withContext
+            }
+        }
+
+        val tryServices = listOf(
+            "shell,v2,TERM=xterm-256color,pty:" to true,
+            "shell:" to false
+        )
+
+        ioMutex.withLock {
+            if (closed || !isAuthorized) {
+                onExit(null, "ADB device not connected")
+                return@withLock
+            }
+
+            var openedLocalId = 0
+            var openedRemoteId = 0
+            var useV2 = false
+            val earlyOutput = ArrayList<ByteArray>()
+
+            for ((service, isV2Candidate) in tryServices) {
+                val localId = nextLocalStreamId.getAndIncrement()
+                val openMsg = AdbMessage.create(
+                    AdbConstants.A_OPEN,
+                    localId,
+                    0,
+                    "$service\u0000".toByteArray(Charsets.UTF_8)
+                )
+                if (!sendPacket(openMsg, 3000)) {
+                    close()
+                    onExit(null, "Failed to open ADB shell stream")
+                    return@withLock
+                }
+
+                var remoteId = 0
+                var failed = false
+                earlyOutput.clear()
+                val openDeadline = System.currentTimeMillis() + 3000L
+                while (System.currentTimeMillis() < openDeadline && !closed) {
+                    when (val outcome = readPacketOutcome(400)) {
+                        is ReadOutcome.Packet -> {
+                            val pkt = outcome.message
+                            when (pkt.command) {
+                                AdbConstants.A_OKAY -> {
+                                    if (pkt.arg1 == localId) {
+                                        remoteId = pkt.arg0
+                                        break
+                                    }
+                                }
+                                AdbConstants.A_WRTE -> {
+                                    if (pkt.arg1 == localId) {
+                                        if (remoteId == 0) remoteId = pkt.arg0
+                                        if (pkt.payload.isNotEmpty()) earlyOutput.add(pkt.payload)
+                                        if (remoteId != 0) sendOkay(localId, remoteId)
+                                        break
+                                    }
+                                }
+                                AdbConstants.A_CLSE -> {
+                                    if (pkt.arg1 == localId || pkt.arg0 == 0) {
+                                        failed = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        is ReadOutcome.Timeout -> continue
+                        is ReadOutcome.IoError -> {
+                            close()
+                            onExit(null, "USB I/O error opening shell")
+                            return@withLock
+                        }
+                    }
+                }
+                if (!failed && remoteId != 0) {
+                    openedLocalId = localId
+                    openedRemoteId = remoteId
+                    useV2 = isV2Candidate
+                    break
+                }
+            }
+
+            if (openedRemoteId == 0) {
+                onExit(null, "Device rejected interactive shell")
+                return@withLock
+            }
+
+            val outbound = Channel<ByteArray>(capacity = Channel.UNLIMITED)
+            val session = AdbShellSession(isV2 = useV2, outbound = outbound)
+            var exitCode: Int? = null
+            var exitReason: String? = null
+            var waitingForOkay = false
+            val v2Buf = ByteArrayOutputStream()
+
+            fun handleInboundBytes(chunk: ByteArray) {
+                if (!useV2) {
+                    if (chunk.isNotEmpty()) onOutput(chunk)
+                    return
+                }
+                v2Buf.write(chunk)
+                val raw = v2Buf.toByteArray()
+                var offset = 0
+                while (raw.size - offset >= 5) {
+                    val id = raw[offset]
+                    val len = ByteBuffer.wrap(raw, offset + 1, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                    if (len < 0 || len > 16 * 1024 * 1024) {
+                        // Desynced; flush raw bytes as fallback
+                        onOutput(raw.copyOfRange(offset, raw.size))
+                        offset = raw.size
+                        break
+                    }
+                    if (raw.size - offset - 5 < len) break
+                    val payload = if (len > 0) raw.copyOfRange(offset + 5, offset + 5 + len) else ByteArray(0)
+                    offset += 5 + len
+                    when (id) {
+                        AdbShellV2.ID_STDOUT, AdbShellV2.ID_STDERR -> {
+                            if (payload.isNotEmpty()) onOutput(payload)
+                        }
+                        AdbShellV2.ID_EXIT -> {
+                            exitCode = if (payload.isNotEmpty()) payload[0].toInt() and 0xFF else 0
+                        }
+                    }
+                }
+                v2Buf.reset()
+                if (offset < raw.size) {
+                    v2Buf.write(raw, offset, raw.size - offset)
+                }
+            }
+
+            onSessionReady(session)
+            if (useV2) {
+                session.resize(initialCols, initialRows)
+            }
+            for (chunk in earlyOutput) {
+                handleInboundBytes(chunk)
+            }
+
+            val pendingOut = ArrayDeque<ByteArray>()
+            try {
+                while (!closed && session.isActive) {
+                    currentCoroutineContext().ensureActive()
+
+                    while (true) {
+                        val next = outbound.tryReceive().getOrNull() ?: break
+                        pendingOut.addLast(next)
+                    }
+
+                    if (!waitingForOkay && pendingOut.isNotEmpty()) {
+                        val chunk = pendingOut.removeFirst()
+                        val maxChunk = negotiatedMaxPayload.coerceAtLeast(1024)
+                        if (chunk.size <= maxChunk) {
+                            val wrte = AdbMessage.create(AdbConstants.A_WRTE, openedLocalId, openedRemoteId, chunk)
+                            if (!sendPacket(wrte, 1500)) {
+                                exitReason = "USB write failed"
+                                break
+                            }
+                            waitingForOkay = true
+                        } else {
+                            pendingOut.addFirst(chunk.copyOfRange(maxChunk, chunk.size))
+                            val wrte = AdbMessage.create(
+                                AdbConstants.A_WRTE,
+                                openedLocalId,
+                                openedRemoteId,
+                                chunk.copyOfRange(0, maxChunk)
+                            )
+                            if (!sendPacket(wrte, 1500)) {
+                                exitReason = "USB write failed"
+                                break
+                            }
+                            waitingForOkay = true
+                        }
+                    }
+
+                    val timeout = if (waitingForOkay || pendingOut.isNotEmpty()) 25 else 50
+                    when (val outcome = readPacketOutcome(timeout)) {
+                        is ReadOutcome.Packet -> {
+                            val pkt = outcome.message
+                            if (pkt.arg1 != openedLocalId && pkt.command != AdbConstants.A_CLSE) continue
+                            when (pkt.command) {
+                                AdbConstants.A_OKAY -> {
+                                    waitingForOkay = false
+                                }
+                                AdbConstants.A_WRTE -> {
+                                    if (pkt.payload.isNotEmpty()) {
+                                        handleInboundBytes(pkt.payload)
+                                    }
+                                    sendOkay(openedLocalId, openedRemoteId)
+                                }
+                                AdbConstants.A_CLSE -> {
+                                    sendClose(openedLocalId, openedRemoteId)
+                                    exitReason = "Session closed"
+                                    break
+                                }
+                            }
+                        }
+                        is ReadOutcome.Timeout -> continue
+                        is ReadOutcome.IoError -> {
+                            exitReason = "USB disconnected"
+                            close()
+                            break
+                        }
+                    }
+                }
+            } finally {
+                session.markClosed()
+                if (!closed && openedRemoteId != 0) {
+                    runCatching { sendClose(openedLocalId, openedRemoteId) }
+                }
+                onExit(exitCode, exitReason)
             }
         }
     }

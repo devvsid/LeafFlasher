@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
@@ -79,6 +80,7 @@ import com.sid_imp.leaf.ui.screens.DeviceControlScreen
 import com.sid_imp.leaf.ui.screens.FileTransferScreen
 import com.sid_imp.leaf.ui.screens.PartitionFlasherScreen
 import com.sid_imp.leaf.ui.screens.ScriptFlasherScreen
+import com.sid_imp.leaf.ui.screens.TerminalScreen
 import com.sid_imp.leaf.ui.theme.*
 
 class MainActivity : ComponentActivity() {
@@ -189,6 +191,13 @@ fun MainAppScreen(viewModel: MainViewModel) {
     var selectedTab by remember { mutableStateOf(NavigationTab.ROM_SCRIPT) }
     val showTutor by viewModel.showOnboardingTutor.collectAsState()
     val showUpdateReminder by viewModel.showUpdateReminder.collectAsState()
+    val showInteractiveTerminal by viewModel.showInteractiveTerminal.collectAsState()
+    val terminalMode by viewModel.terminalMode.collectAsState()
+    val terminalConnected by viewModel.terminalConnected.collectAsState()
+    val terminalConnecting by viewModel.terminalConnecting.collectAsState()
+    val terminalStatusText by viewModel.terminalStatusText.collectAsState()
+    val isRecordingTerminal by viewModel.isRecordingTerminal.collectAsState()
+    val recordingFileLabel by viewModel.recordingFileLabel.collectAsState()
     val isFlashingActive by viewModel.isFlashingActive.collectAsState()
     val isZipExtracting by viewModel.isZipExtracting.collectAsState()
     val isSingleFlashing by viewModel.isSinglePartitionFlashing.collectAsState()
@@ -327,6 +336,24 @@ fun MainAppScreen(viewModel: MainViewModel) {
                             ) {
                                 val btnSize = metrics.headerButtonSizeDp.dp
                                 val iconSize = (metrics.headerButtonSizeDp * 0.48f).dp
+                                Box(
+                                    modifier = Modifier
+                                        .size(btnSize)
+                                        .clip(CircleShape)
+                                        .background(OneUiCardSurface)
+                                        .oneUiBounceClick(pressedScale = 0.88f) {
+                                            viewModel.openInteractiveTerminal()
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Terminal,
+                                        contentDescription = "Open Terminal",
+                                        tint = OneUiCyan,
+                                        modifier = Modifier.size(iconSize)
+                                    )
+                                }
+
                                 Box(
                                     modifier = Modifier
                                         .size(btnSize)
@@ -577,7 +604,26 @@ fun MainAppScreen(viewModel: MainViewModel) {
         }
     }
 
-    if (showTutor && !focusMode) {
+    if (showInteractiveTerminal) {
+        TerminalScreen(
+            terminal = viewModel.interactiveTerminal,
+            mode = terminalMode,
+            isConnected = terminalConnected,
+            isConnecting = terminalConnecting,
+            statusText = terminalStatusText,
+            isRecording = isRecordingTerminal,
+            recordingLabel = recordingFileLabel,
+            onBack = { viewModel.closeInteractiveTerminal() },
+            onReconnect = { viewModel.connectInteractiveTerminal() },
+            onDisconnect = { viewModel.disconnectInteractiveTerminal() },
+            onSendRaw = { viewModel.sendTerminalRaw(it) },
+            onSendLine = { viewModel.sendTerminalLine(it) },
+            onResize = { cols, rows -> viewModel.resizeTerminal(cols, rows) },
+            onClear = { viewModel.clearTerminal() },
+            onStartRecording = { uri, name -> viewModel.startTerminalRecording(uri, name) },
+            onStopRecording = { viewModel.stopTerminalRecording() }
+        )
+    } else if (showTutor && !focusMode) {
         OneUiOnboardingTutorDialog(
             originBounds = tutorOriginBounds,
             onFinish = { viewModel.completeOnboardingTutor() }

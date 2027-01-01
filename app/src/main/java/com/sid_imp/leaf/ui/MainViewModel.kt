@@ -11,6 +11,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.sid_imp.leaf.fastboot.*
 import com.sid_imp.leaf.script.*
+import com.sid_imp.leaf.terminal.Vt100Terminal
+import com.sid_imp.leaf.ui.screens.TerminalConnectionMode
 import com.sid_imp.leaf.util.LeafLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -495,6 +497,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        disconnectInteractiveTerminal()
         usbManager.stop()
     }
 
@@ -4003,5 +4006,251 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             bytes >= 1024 -> String.format(Locale.US, "%.2f KB", bytes.toDouble() / 1024)
             else -> "$bytes B"
         }
+    }
+
+    // --- Interactive Full-Screen USB Terminal (ADB PTY / Shell + Fastboot) ---
+    val interactiveTerminal = Vt100Terminal(
+        initialCols = 60,
+        initialRows = 24,
+        onSendReply = { reply -> sendTerminalRaw(reply) }
+    )
+
+    private val _showInteractiveTerminal = MutableStateFlow(false)
+    val showInteractiveTerminal: StateFlow<Boolean> = _showInteractiveTerminal.asStateFlow()
+
+    private val _terminalMode = MutableStateFlow(TerminalConnectionMode.OFFLINE)
+    val terminalMode: StateFlow<TerminalConnectionMode> = _terminalMode.asStateFlow()
+
+    private val _terminalConnected = MutableStateFlow(false)
+    val terminalConnected: StateFlow<Boolean> = _terminalConnected.asStateFlow()
+
+    private val _terminalConnecting = MutableStateFlow(false)
+    val terminalConnecting: StateFlow<Boolean> = _terminalConnecting.asStateFlow()
+
+    private val _terminalStatusText = MutableStateFlow("")
+    val terminalStatusText: StateFlow<String> = _terminalStatusText.asStateFlow()
+
+    private val _isRecordingTerminal = MutableStateFlow(false)
+    val isRecordingTerminal: StateFlow<Boolean> = _isRecordingTerminal.asStateFlow()
+
+    private val _recordingFileLabel = MutableStateFlow("")
+    val recordingFileLabel: StateFlow<String> = _recordingFileLabel.asStateFlow()
+
+    private val recordingLock = Any()
+    private var recordingStream: java.io.OutputStream? = null
+
+    private val ansiEscapeRegex = Regex("""\u001B\[[0-?]*[ -/]*[@-~]|\u001B\][^\u0007]*(\u0007|\u001B\\)""")
+
+    fun startTerminalRecording(uri: Uri, displayName: String): Boolean {
+        stopTerminalRecording()
+        return runCatching {
+            val out = context.contentResolver.openOutputStream(uri, "w")
+                ?: error("Could not open output file")
+            synchronized(recordingLock) {
+                recordingStream = out
+            }
+            _recordingFileLabel.value = displayName
+            _isRecordingTerminal.value = true
+            true
+        }.getOrElse {
+            _isRecordingTerminal.value = false
+            _recordingFileLabel.value = ""
+            false
+        }
+    }
+
+    fun stopTerminalRecording() {
+        synchronized(recordingLock) {
+            runCatching { recordingStream?.flush() }
+            runCatching { recordingStream?.close() }
+            recordingStream = null
+        }
+        _isRecordingTerminal.value = false
+        _recordingFileLabel.value = ""
+    }
+
+    private fun writeToTerminalRecording(bytes: ByteArray) {
+        if (!_isRecordingTerminal.value || bytes.isEmpty()) return
+        val clean = ansiEscapeRegex.replace(String(bytes, Charsets.UTF_8), "")
+        if (clean.isEmpty()) return
+        synchronized(recordingLock) {
+            val out = recordingStream ?: return
+            runCatching {
+                out.write(clean.toByteArray(Charsets.UTF_8))
+                out.flush()
+            }
+        }
+    }
+
+    private fun writeToTerminalRecordingText(text: String) {
+        if (!_isRecordingTerminal.value || text.isEmpty()) return
+        writeToTerminalRecording(text.toByteArray(Charsets.UTF_8))
+    }
+
+    @Volatile
+    private var activeShellSession: AdbShellSession? = null
+    private var shellJob: Job? = null
+
+    fun openInteractiveTerminal() {
+        _showInteractiveTerminal.value = true
+        if (!_terminalConnected.value && !_terminalConnecting.value) {
+            connectInteractiveTerminal()
+        }
+    }
+
+    fun closeInteractiveTerminal() {
+        _showInteractiveTerminal.value = false
+    }
+
+    fun connectInteractiveTerminal() {
+        disconnectInteractiveTerminal(silent = true)
+        val mode = usbManager.modeFlow.value
+        if (mode.isAdbConnected) {
+            val adb = usbManager.adbDeviceFlow.value
+            if (adb == null || !adb.isConnected) {
+                _terminalMode.value = TerminalConnectionMode.OFFLINE
+                _terminalConnected.value = false
+                _terminalStatusText.value = "ADB device not connected"
+                interactiveTerminal.feedText("\r\n\u001b[31m[!] ADB device not connected\u001b[0m\r\n")
+                return
+            }
+            if (mode == FastbootMode.ADB_SIDELOAD) {
+                _terminalMode.value = TerminalConnectionMode.OFFLINE
+                _terminalConnected.value = false
+                _terminalStatusText.value = "ADB Sideload mode (shell unavailable)"
+                interactiveTerminal.feedText("\r\n\u001b[33m[!] Device is in ADB Sideload mode — interactive shell is unavailable.\u001b[0m\r\n")
+                return
+            }
+            _terminalConnecting.value = true
+            _terminalStatusText.value = "Opening interactive shell..."
+            shellJob = viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    adb.runInteractiveShell(
+                        initialCols = interactiveTerminal.cols,
+                        initialRows = interactiveTerminal.rows,
+                        onSessionReady = { session ->
+                            activeShellSession = session
+                            _terminalConnecting.value = false
+                            _terminalConnected.value = true
+                            _terminalMode.value = if (session.isV2) {
+                                TerminalConnectionMode.ADB_PTY
+                            } else {
+                                TerminalConnectionMode.ADB_SHELL
+                            }
+                            val protoLabel = if (session.isV2) "shell,v2 PTY" else "legacy shell"
+                            val devName = adb.productName.ifBlank { "USB Device" }
+                            _terminalStatusText.value = "$devName ($protoLabel)"
+                        },
+                        onOutput = { chunk ->
+                            interactiveTerminal.feed(chunk)
+                            writeToTerminalRecording(chunk)
+                        },
+                        onExit = { exitCode, message ->
+                            activeShellSession = null
+                            _terminalConnecting.value = false
+                            _terminalConnected.value = false
+                            _terminalMode.value = TerminalConnectionMode.OFFLINE
+                            val info = buildString {
+                                append("\r\n\u001b[33m[session ended")
+                                if (exitCode != null) append(" • exit=$exitCode")
+                                if (!message.isNullOrBlank()) append(" • $message")
+                                append("]\u001b[0m\r\n")
+                            }
+                            _terminalStatusText.value = message ?: "Disconnected"
+                            interactiveTerminal.feedText(info)
+                        }
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    activeShellSession = null
+                    _terminalConnecting.value = false
+                    _terminalConnected.value = false
+                    _terminalMode.value = TerminalConnectionMode.OFFLINE
+                    _terminalStatusText.value = e.message ?: "Shell error"
+                    interactiveTerminal.feedText("\r\n\u001b[31m[!] ${e.message ?: "Shell error"}\u001b[0m\r\n")
+                }
+            }
+        } else if (mode == FastbootMode.BOOTLOADER || mode == FastbootMode.FASTBOOTD) {
+            _terminalMode.value = TerminalConnectionMode.FASTBOOT
+            _terminalConnected.value = true
+            _terminalConnecting.value = false
+            _terminalStatusText.value = if (mode == FastbootMode.FASTBOOTD) "FastbootD command mode" else "Bootloader Fastboot mode"
+            interactiveTerminal.feedText(
+                "\u001b[36m[LeafFlasher Fastboot Console — ${mode.name}]\u001b[0m\r\n" +
+                    "Type any fastboot command (e.g. \u001b[32mgetvar all\u001b[0m, \u001b[32mreboot bootloader\u001b[0m)\r\n"
+            )
+        } else {
+            _terminalMode.value = TerminalConnectionMode.OFFLINE
+            _terminalConnected.value = false
+            _terminalConnecting.value = false
+            _terminalStatusText.value = "No USB device connected"
+            interactiveTerminal.feedText(
+                "\r\n\u001b[33m[!] Connect a device in ADB (OS/Recovery) or Fastboot mode and tap Refresh.\u001b[0m\r\n"
+            )
+        }
+    }
+
+    fun disconnectInteractiveTerminal(silent: Boolean = false) {
+        activeShellSession?.close()
+        activeShellSession = null
+        shellJob?.cancel()
+        shellJob = null
+        _terminalConnecting.value = false
+        _terminalConnected.value = false
+        if (!silent) {
+            stopTerminalRecording()
+            _terminalMode.value = TerminalConnectionMode.OFFLINE
+            _terminalStatusText.value = "Session stopped"
+        }
+    }
+
+    fun sendTerminalRaw(bytes: ByteArray) {
+        val session = activeShellSession ?: return
+        if (!session.write(bytes) && !session.isActive) {
+            _terminalConnected.value = false
+        }
+    }
+
+    fun sendTerminalLine(line: String) {
+        val mode = _terminalMode.value
+        if (mode == TerminalConnectionMode.FASTBOOT) {
+            viewModelScope.launch(Dispatchers.IO) {
+                interactiveTerminal.feedText("\u001b[36mfastboot>\u001b[0m $line\r\n")
+                writeToTerminalRecordingText("fastboot> $line\n")
+                val dev = requireFastbootDevice("Terminal")
+                if (dev == null) {
+                    interactiveTerminal.feedText("\u001b[31m[!] Fastboot device disconnected\u001b[0m\r\n")
+                    _terminalConnected.value = false
+                    _terminalMode.value = TerminalConnectionMode.OFFLINE
+                    return@launch
+                }
+                val clean = line.trim().removePrefix("fastboot").trim()
+                if (clean.isEmpty()) return@launch
+                val resp = dev.sendCommand(
+                    command = clean,
+                    timeoutMs = 15000,
+                    infoCallback = { info ->
+                        interactiveTerminal.feedText("$info\r\n")
+                        writeToTerminalRecordingText("$info\n")
+                    }
+                )
+                val color = if (resp.type == ResponseType.OKAY) "\u001b[32m" else "\u001b[31m"
+                val suffix = if (resp.payload.isNotBlank()) ": ${resp.payload}" else ""
+                interactiveTerminal.feedText("$color${resp.type.name}$suffix\u001b[0m\r\n")
+                writeToTerminalRecordingText("${resp.type.name}$suffix\n")
+            }
+            return
+        }
+        sendTerminalRaw((line + "\r").toByteArray(Charsets.UTF_8))
+    }
+
+    fun resizeTerminal(cols: Int, rows: Int) {
+        interactiveTerminal.resize(cols, rows)
+        activeShellSession?.resize(cols, rows)
+    }
+
+    fun clearTerminal() {
+        interactiveTerminal.clear(clearScrollback = true)
     }
 }
